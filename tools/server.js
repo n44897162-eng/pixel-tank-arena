@@ -574,10 +574,10 @@ function lanAddresses() {
 server.listen(CFG.port, CFG.host, () => {
   console.log('▦ ' + CFG.name + ' 已启动（v' + VERSION + '）');
   console.log('   本机：    http://127.0.0.1:' + CFG.port + '/');
-  for (const ip of lanAddresses()) console.log('   局域网：  http://' + ip + ':' + CFG.port + '/   （同一 Wi-Fi 的其他电脑用这个）');
+  for (const ip of lanAddresses()) console.log('   内网/局域网：http://' + ip + ':' + CFG.port + '/');
   console.log('   接口：    WS /ws · GET /api/status · GET /api/rooms');
   if (CFG.host !== '127.0.0.1') {
-    console.log('   提示：其他电脑连不上时，检查 Windows 防火墙是否放行 TCP ' + CFG.port + '（README 有 netsh 命令）。');
+    console.log('   提示：别人连不上时，检查云安全组与本机防火墙是否放行 TCP ' + CFG.port + '（README 有说明）。');
   }
   console.log('   Ctrl+C 停止。');
 });

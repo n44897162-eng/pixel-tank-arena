@@ -49,6 +49,32 @@
   })();
   let pendingJoin = INVITE_CODE;
 
+  function inviteUrl() {
+    return location.origin + location.pathname + '?room=' + roomCode;
+  }
+
+  // 非 HTTPS 页面没有 navigator.clipboard，退回到 textarea + execCommand，再不行弹窗让用户手动复制
+  function copyText(text, done) {
+    const legacy = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) done(); else window.prompt('复制邀请链接：', text);
+      } catch (e) { window.prompt('复制邀请链接：', text); }
+    };
+    if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, legacy);
+    } else legacy();
+  }
+
   const $ = (id) => document.getElementById(id);
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const r2 = (v) => Math.round(v * 100) / 100;
@@ -155,6 +181,8 @@
     if (lobby) lobby.classList.toggle('hidden', inRoom);
     if (!inRoom) return;
     $('netRoomCode').textContent = room.code;
+    const linkEl = $('netLink');
+    if (linkEl) linkEl.textContent = inviteUrl();
     $('netPlayers').innerHTML = room.players.length
       ? room.players.map((p) => playerRow(p, p.id === myId, p.id === room.hostId)).join('')
       : '<div class="net-empty">等待玩家加入…</div>';
@@ -618,10 +646,8 @@
     bind('netClose', () => { if (!roomCode) closeModal(); else toast('先离开房间再关闭面板', 'err'); });
     bind('netCopy', () => {
       if (!roomCode) return;
-      const url = location.origin + location.pathname + '?room=' + roomCode;
-      const done = () => toast('邀请链接已复制：' + url);
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(done, () => toast('邀请链接：' + url));
-      else toast('邀请链接：' + url);
+      const url = inviteUrl();
+      copyText(url, () => toast('邀请链接已复制：' + url));
     });
     const rooms = $('netRooms');
     if (rooms) rooms.addEventListener('click', (e) => {
