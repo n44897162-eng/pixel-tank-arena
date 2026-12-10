@@ -100,7 +100,12 @@ wscript tools\play.vbs /nobrowser   :: 只启动服务
 1. 一台电脑运行 `node tools/server.js` 作为服务器（同时可作为玩家）。
 2. 所有玩家用浏览器访问 `http://<服务器IP>:8931/`。
 3. 大厅点击「🌐 联机对战」，填写昵称并连接；创建房间或输入 4 位房间码加入。
-4. 其他玩家点击「准备」，房主点击「开始」。人数不足时由内置 AI 补齐，掉线玩家由 AI 接管。
+4. 房主建房后点击「复制邀请链接」，把链接发给朋友；对方打开链接会自动连接并加入该房间。
+5. 其他玩家点击「准备」，房主点击「开始」。人数不足时由内置 AI 补齐，掉线玩家由 AI 接管。
+
+### 邀请链接
+
+房间内点「复制邀请链接」得到形如 `http://<服务器地址>:8931/?room=ABCD` 的链接。对方在浏览器打开后会自动连接、自动加入该房间；若房间已解散，则回到大厅并提示“房间不存在”。
 
 ### 局域网
 
@@ -117,7 +122,43 @@ netsh advfirewall firewall add rule name="PixelTankArena" dir=in action=allow pr
 
 ### 公网
 
-在路由器上将 TCP 8931 端口转发到服务器电脑，其他玩家访问 `http://<公网IP>:8931/`。也可使用内网穿透工具暴露该端口。
+**方式一：路由器端口转发** —— 在路由器上将 TCP 8931 转发到服务器电脑，其他玩家访问 `http://<公网IP>:8931/`。也可使用内网穿透工具暴露该端口。
+
+**方式二：Linux 服务器（推荐长期使用）** —— 一台有公网 IP 的服务器即可承载全部玩家：
+
+```bash
+# 1) Node.js ≥ 22（已有可跳过；x64 用 npmmirror 镜像加速）
+cd /tmp
+curl -fsSLO https://npmmirror.com/mirrors/node/v22.14.0/node-v22.14.0-linux-x64.tar.xz
+tar -xJf node-v22.14.0-linux-x64.tar.xz -C /usr/local --strip-components=1
+
+# 2) 把项目放到 /opt/pixel-tank-arena（在开发机上执行）
+rsync -av --delete ./ user@<服务器IP>:/opt/pixel-tank-arena/
+
+# 3) systemd 守护（开机自启、崩溃自动重启）
+sudo tee /etc/systemd/system/pixel-tank-arena.service >/dev/null <<'EOF'
+[Unit]
+Description=Pixel Tank Arena server
+After=network.target
+[Service]
+WorkingDirectory=/opt/pixel-tank-arena
+ExecStart=/usr/local/bin/node tools/server.js 8931
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now pixel-tank-arena
+
+# 4) 放行端口（云厂商安全组同时放行 TCP 8931）
+sudo ufw allow 8931/tcp
+# CentOS/Rocky: sudo firewall-cmd --add-port=8931/tcp --permanent && sudo firewall-cmd --reload
+
+# 5) 验证
+curl -s http://127.0.0.1:8931/api/status
+```
+
+部署后，所有人访问 `http://<公网IP>:8931/`，房主建房后把邀请链接发出去即可。
 
 ### 服务器配置与状态
 

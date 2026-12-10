@@ -40,6 +40,15 @@
   let inputTimer = 0;
   let aim = { x: NaN, y: NaN, fire: false };
 
+  // 邀请链接：?room=ABCD（或 ?join=ABCD）打开即自动连接并加入房间
+  const INVITE_CODE = (function () {
+    try {
+      const q = new URLSearchParams(location.search);
+      return (q.get('room') || q.get('join') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+    } catch (e) { return ''; }
+  })();
+  let pendingJoin = INVITE_CODE;
+
   const $ = (id) => document.getElementById(id);
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const r2 = (v) => Math.round(v * 100) / 100;
@@ -205,6 +214,7 @@
         if (msg.name) myName = msg.name;
         if (!roomCode && msg.rooms) roomList = msg.rooms;
         updateUi();
+        if (pendingJoin && !roomCode) { const code = pendingJoin; pendingJoin = ''; joinRoom(code); }
         break;
       case 'rooms':
         roomList = msg.rooms || [];
@@ -221,6 +231,7 @@
         openModal();
         break;
       case 'err':
+        if (pendingJoin) pendingJoin = '';
         toast(msg.msg || '服务器拒绝了操作', 'err');
         break;
       case 'pong':
@@ -607,9 +618,10 @@
     bind('netClose', () => { if (!roomCode) closeModal(); else toast('先离开房间再关闭面板', 'err'); });
     bind('netCopy', () => {
       if (!roomCode) return;
-      const done = () => toast('房间码已复制：' + roomCode);
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(roomCode).then(done, () => toast('房间码：' + roomCode));
-      else toast('房间码：' + roomCode);
+      const url = location.origin + location.pathname + '?room=' + roomCode;
+      const done = () => toast('邀请链接已复制：' + url);
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(done, () => toast('邀请链接：' + url));
+      else toast('邀请链接：' + url);
     });
     const rooms = $('netRooms');
     if (rooms) rooms.addEventListener('click', (e) => {
@@ -635,9 +647,8 @@
       });
     }
     updateUi();
+    if (INVITE_CODE && !connected) { openModal(); setTimeout(connect, 250); }
   }
-
-  // app.js 的帧循环在 draw 之前调用 beforeDraw，保证插值后的位置就是这一帧画出来的位置
   window.TankNet = {
     init,
     openModal,
