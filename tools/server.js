@@ -26,7 +26,7 @@ const { attachWebSocket } = require('./net/ws');
 const { loadBuiltins, createBot } = require('./net/bots');
 
 const ROOT = path.join(__dirname, '..');
-const VERSION = '1.3.1';
+const VERSION = '1.4.0';
 const TICK = 30;                                  // 服务器模拟频率（与游戏引擎一致）
 const SNAPSHOT_EVERY = 2;                         // 每 2 个 tick 发一次快照
 const SNAPSHOT_HZ = TICK / SNAPSHOT_EVERY;        // = 15Hz
@@ -131,16 +131,19 @@ function mapJSON(map) {
 }
 function sanitizeSettings(s) {
   const src = s || {};
+  const mode = src.mode === 'survival' ? 'survival' : src.mode === 'score' ? 'score' : 'arena';
   return {
-    mode: src.mode === 'arena' ? 'arena' : 'survival',
+    mode,
     mapSize: ['small', 'medium', 'large'].indexOf(src.mapSize) >= 0 ? src.mapSize : 'medium',
     tankCount: clamp(int(src.tankCount) || 10, 2, engine.MAX_TANKS),
     items: src.items !== false,
     lava: src.lava !== false,
     lavaSpeed: clamp(num(src.lavaSpeed) || 1, 0.5, 3),
     rounds: clamp(int(src.rounds) || 3, 1, 20),
-    roundTime: clamp(num(src.roundTime) || 60, 15, 600),
+    // 无限积分模式只看“场上独存 5 秒”，roundTime 仅用来给熔岩收圈定节奏
+    roundTime: mode === 'score' ? 90 : clamp(num(src.roundTime) || 60, 15, 600),
     duration: clamp(num(src.duration) || 180, 30, 1800),
+    scoreCap: clamp(int(src.scoreCap) || 0, 0, 999),
     ai: Array.isArray(src.ai) ? src.ai.filter((id) => typeof id === 'string' && BUILTIN_BY_ID[id]).slice(0, 40) : [],
   };
 }
@@ -235,7 +238,7 @@ function startMatch(room) {
   const seed = (Date.now() ^ ((Math.random() * 0x7fffffff) | 0)) >>> 0;
   const state = engine.createMatch({
     seed, mapSize: s.mapSize, mode: s.mode, duration: s.duration, rounds: s.rounds, roundTime: s.roundTime,
-    items: s.items, lava: s.lava, lavaSpeed: s.lavaSpeed, tanks: tankCfgs,
+    items: s.items, lava: s.lava, lavaSpeed: s.lavaSpeed, tanks: tankCfgs, scoreCap: s.scoreCap,
   });
   room.state = state;
   room.phase = 'playing';
@@ -278,6 +281,7 @@ function startMatch(room) {
       config: {
         mode: s.mode, mapSize: s.mapSize, seed, rounds: s.rounds, roundTime: s.roundTime, duration: s.duration,
         items: s.items, lava: s.lava, lavaSpeed: s.lavaSpeed, cols: state.config.cols, rows: state.config.rows,
+        scoreCap: state.config.scoreCap, winBonus: state.config.winBonus, soloHold: state.config.soloHold,
       },
       tanks: state.tanks.map((t) => ({ id: t.id, name: t.name, author: t.author, color: t.color, human: !!room.seats.find((x) => x.tankId === t.id && x.clientId) })),
     });
@@ -288,7 +292,7 @@ function startMatch(room) {
 }
 
 // ------------------------------------------------------------------ 模拟
-const HUMAN_DEADZONE = 16;
+const HUMAN_DEADZONE = 12;
 
 function humanAction(state, tank, input) {
   if (!input || !isFinite(input.x) || !isFinite(input.y)) return { move: 0, turn: 0, fire: false };
@@ -299,7 +303,13 @@ function humanAction(state, tank, input) {
     let diff = Math.atan2(dy, dx) - tank.angle;
     diff = ((diff + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
     turn = clamp(diff / (engine.PHYS.turnSpeed * engine.DT), -1, 1);
-    if (dist > HUMAN_DEADZONE) move = Math.abs(diff) > 1.15 ? 0.4 : 1;
+    if (dist > HUMAN_DEADZONE) {
+      const ad = Math.abs(diff);
+      // 平滑油门：方向越准开得越快；目标在正后方且很近时先倒车拉开空间
+      if (ad > 2.6 && dist < 46) move = -0.6;
+      else if (ad > 1.4) move = 0.35;
+      else move = clamp(0.45 + 0.55 * Math.cos(ad), 0.45, 1);
+    }
   }
   return { move, turn, fire: !!input.fire };
 }
@@ -382,6 +392,7 @@ function sendSnapshot(room, force) {
     t: 'snap', tick: state.tick, time: r2(state.time), round: state.round, roundTime: r2(state.roundTime), phase: state.phase,
     zone: z ? [z.level, z.maxLevel, (function () { const n = engine.zoneNextIn(state); return n == null ? null : r2(Math.max(0, n)); })()] : null,
     sudden: state.sudden ? [r1(state.sudden.left), r1(state.sudden.nextDrain)] : null,
+    solo: state.mode === 'score' ? r2(Math.max(0, state.config.soloHold - state.soloTimer)) : null,
     tanks: state.tanks.map(tankRow),
     bullets: state.bullets.map((b) => [b.id, b.owner, Math.round(b.x), Math.round(b.y), r2(b.angle), KIND_CODE[b.kind] || 0, b.ghost ? 1 : 0]),
     items: state.items.map((it) => [it.type, Math.round(it.x), Math.round(it.y), it.id, r1(it.ttl)]),
@@ -520,6 +531,18 @@ function handleMessage(client, text) {
       if (!room || room.phase === 'playing') return;
       if (client.id !== room.hostId) { send(client, { t: 'err', msg: '只有房主能选择电脑策略' }); return; }
       room.settings.ai = sanitizeSettings(Object.assign({}, room.settings, { ai: msg.ids })).ai;
+      pushRoomInfo(room);
+      break;
+    }
+    case 'settings': {
+      if (!room || room.phase === 'playing') return;
+      if (client.id !== room.hostId) { send(client, { t: 'err', msg: '只有房主能修改房间设置' }); return; }
+      const src = msg.settings || {};
+      const patch = {};
+      ['mode', 'scoreCap', 'tankCount', 'mapSize', 'items', 'lava', 'lavaSpeed', 'rounds', 'roundTime'].forEach((k) => {
+        if (src[k] !== undefined) patch[k] = src[k];
+      });
+      room.settings = sanitizeSettings(Object.assign({}, room.settings, patch));
       pushRoomInfo(room);
       break;
     }

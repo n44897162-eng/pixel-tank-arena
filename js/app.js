@@ -705,7 +705,7 @@ function onTick(me, world, api) {
   }
 
   // 真人动作：坦克朝光标方向转；离得远就向前开，贴得太近就停住；大角度偏差时先原地转向
-  const HUMAN_DEADZONE = 16;   // 光标离坦克这么近（世界像素，约半格）就停住
+  const HUMAN_DEADZONE = 12;   // 光标离坦克这么近（世界像素，约半格）就停住
   function humanAction(state, t) {
     const p = App.pointer;
     const tr = renderer.transform;
@@ -720,7 +720,13 @@ function onTick(me, world, api) {
       let diff = Math.atan2(dy, dx) - t.angle;
       diff = ((diff + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
       turn = Math.max(-1, Math.min(1, diff / (engine.PHYS.turnSpeed * engine.DT)));
-      if (dist > HUMAN_DEADZONE) move = Math.abs(diff) > 1.15 ? 0.4 : 1;   // 角度差太大先原地转，别绕大圈
+      if (dist > HUMAN_DEADZONE) {
+        const ad = Math.abs(diff);
+        // 平滑油门：方向越准开得越快；目标在正后方且很近时先倒车拉开空间
+        if (ad > 2.6 && dist < 46) move = -0.6;
+        else if (ad > 1.4) move = 0.35;
+        else move = Math.max(0.45, Math.min(1, 0.45 + 0.55 * Math.cos(ad)));
+      }
     }
     return { move, turn, fire: !!p.down };
   }
@@ -935,15 +941,22 @@ function onTick(me, world, api) {
       } else if (ev.type === 'shield') {
         b.feed.unshift({ t: b.state.time, html: `<span class="t">${fmtTime(b.state.time)}</span>🛡 护盾被击碎` });
       } else if (ev.type === 'roundStart') {
-        b.feed.unshift({ t: b.state.time, html: `—— 第 ${ev.round} 回合开始 ——` });
+        const scoreMode = b.state.config.mode === 'score';
+        b.feed.unshift({ t: b.state.time, html: scoreMode ? `—— 第 ${ev.round} 局开始（新地图） ——` : `—— 第 ${ev.round} 回合开始 ——` });
         for (const brain of b.brains) brain.newRound(ev.round);
         b.selDebug = []; b.selLogs = [];
         if (b.humanId) renderer.pingSelf();          // 新回合先把玩家的位置标出来
       } else if (ev.type === 'roundEnd') {
+        const scoreMode = b.state.config.mode === 'score';
+        const bonus = (b.state.config && b.state.config.winBonus != null) ? b.state.config.winBonus : engine.WIN_BONUS;
         const wt = ev.winnerId != null ? b.state.tanks.find((t) => t.id === ev.winnerId) : null;
         b.feed.unshift({ t: b.state.time, html: wt
-          ? `🏆 ${esc(wt.name)} 赢了第 ${ev.round} 回合（场上只剩它一个，+${engine.WIN_BONUS} 分）`
-          : `—— 第 ${ev.round} 回合时间到，没有胜者，无人加分 ——` });
+          ? (scoreMode
+            ? `🏆 ${esc(wt.name)} 活到了最后（第 ${ev.round} 局 +${bonus} 分）`
+            : `🏆 ${esc(wt.name)} 赢了第 ${ev.round} 回合（场上只剩它一个，+${bonus} 分）`)
+          : (scoreMode
+            ? `—— 第 ${ev.round} 局结束：没有坦克存活，本局无人加分 ——`
+            : `—— 第 ${ev.round} 回合时间到，没有胜者，无人加分 ——`) });
       } else if (ev.type === 'zone') {
         b.feed.unshift({ t: b.state.time, html: `<span class="t">${fmtTime(b.state.time)}</span>🌋 熔岩涌入：第 ${ev.level} 圈，安全区缩小了` });
       } else if (ev.type === 'wallsOpen') {
@@ -1042,13 +1055,21 @@ function onTick(me, world, api) {
     const zoneText = !z ? '' : nextIn == null ? (z.level > 0 ? ' · 🌋 熔岩已收完' : '') : ` · 🌋 ${z.level}/${z.maxLevel} 圈，下一圈 ${Math.max(0, nextIn).toFixed(1)}s`;
     const suddenText = st.sudden && st.phase === 'playing' ? ` · ⚔ 决胜时刻，还剩 ${Math.max(0, Math.ceil(st.sudden.left))}s` : '';
     const clock = st.sudden ? `还剩 ${Math.max(0, Math.ceil(st.sudden.left))}s` : `剩余 ${Math.max(0, Math.ceil(cfg.roundTime - st.roundTime))}s`;
-    const modeName = b.net ? '🌐 联机对战' : b.humanId ? '🖱 人机对战' : (cfg.mode === 'arena' ? '限时混战' : '淘汰赛');
+    const modeName = b.net ? '🌐 联机对战' : b.humanId ? '🖱 人机对战' : (cfg.mode === 'arena' ? '限时混战' : cfg.mode === 'score' ? '♾ 无限积分' : '淘汰赛');
     const me = b.humanId ? st.byId[b.humanId] : null;
     const meDead = me && !me.alive ? ' · 你已淘汰，观战中' : '';
     const meIdle = me && me.alive && me.idle >= 4 ? ` · ⏱ 停留 ${me.idle.toFixed(1)}s，快移动！` : '';
-    const info = cfg.mode === 'arena'
-      ? `${modeName} · ${mapName} · 种子 ${cfg.seed} · 剩余 ${Math.max(0, Math.ceil(cfg.duration - st.time))}s · ${st.tanks.length} 辆坦克${zoneText}${meIdle}`
-      : `${modeName} · 回合 ${st.round}/${cfg.rounds} · ${mapName} · ${clock} · 存活 ${st.tanks.filter((t) => t.alive).length}/${st.tanks.length}${zoneText}${suddenText}${meIdle}${meDead}`;
+    let info;
+    if (cfg.mode === 'score') {
+      const aliveN = st.tanks.filter((t) => t.alive).length;
+      const capText = cfg.scoreCap > 0 ? ` · 目标 ${cfg.scoreCap} 分` : ' · 不限分';
+      const soloText = st.solo != null && aliveN <= 1 ? ` · 独存 ${Math.max(0, st.solo).toFixed(1)}s 后结束本局` : '';
+      info = `${modeName} · ♾ 无限积分 · 第 ${st.round} 局${capText} · ${mapName} · 存活 ${aliveN}/${st.tanks.length}${zoneText}${soloText}${meIdle}${meDead}`;
+    } else if (cfg.mode === 'arena') {
+      info = `${modeName} · ${mapName} · 种子 ${cfg.seed} · 剩余 ${Math.max(0, Math.ceil(cfg.duration - st.time))}s · ${st.tanks.length} 辆坦克${zoneText}${meIdle}`;
+    } else {
+      info = `${modeName} · 回合 ${st.round}/${cfg.rounds} · ${mapName} · ${clock} · 存活 ${st.tanks.filter((t) => t.alive).length}/${st.tanks.length}${zoneText}${suddenText}${meIdle}${meDead}`;
+    }
     if (info !== lastInfo) { lastInfo = info; $('battleInfo').textContent = info; }   // 文字没变就不写 DOM
   }
 
@@ -1119,7 +1140,9 @@ function onTick(me, world, api) {
     const b = App.battle;
     if (!b) return;
     const st = b.state.result;
-    const reasonText = { time: '时间到', rounds: '打满全部回合', manual: '手动结束' }[st.reason] || st.reason;
+    const reasonText = { time: '时间到', rounds: '打满全部回合', score: '有坦克达到分数上限', manual: '手动结束' }[st.reason] || st.reason;
+    const bonus = (b.state.config && b.state.config.winBonus != null) ? b.state.config.winBonus : engine.WIN_BONUS;
+    const roundCol = b.state.mode === 'arena' ? '' : (b.state.mode === 'score' ? '局胜' : '回合胜');
     const champ = st.standings[0];
     $('resultTitle').innerHTML = champ ? `🏁 冠军：<span style="color:${paletteColor(champ.color)}">${esc(champ.name)}</span>（${fmtScore(champ.score)}）` : '🏁 对局结束';
     const rows = st.standings.map((s) => {
@@ -1129,7 +1152,7 @@ function onTick(me, world, api) {
       return `<tr class="${s.rank === 1 ? 'champ' : ''}"><td>${s.rank}</td>` +
         `<td><span class="dot" style="background:${paletteColor(s.color)}"></span>${esc(s.name)}</td>` +
         `<td>${esc(s.author || '')}</td><td><b>${fmtScore(s.score)}</b></td>` +
-        `<td>${s.kills}</td>${b.state.mode === 'survival' ? `<td title="活到本回合最后一场的次数，每次 +${engine.WIN_BONUS} 分">${s.wins}</td>` : ''}<td>${s.deaths}</td><td>${s.selfKills}</td><td>${env.lava}/${env.idle}${env.sudden ? '/' + env.sudden : ''}</td><td>${s.damageDealt}</td>` +
+        `<td>${s.kills}</td>${roundCol ? `<td title="活到本局最后的次数，每次 +${bonus} 分">${s.wins}</td>` : ''}<td>${s.deaths}</td><td>${s.selfKills}</td><td>${env.lava}/${env.idle}${env.sudden ? '/' + env.sudden : ''}</td><td>${s.damageDealt}</td>` +
         `<td>${acc}%</td><td>${s.items}</td>` +
         `<td>${brain && brain.dead ? '⛔ 策略停用' : ''}</td></tr>`;
     }).join('');
@@ -1139,12 +1162,16 @@ function onTick(me, world, api) {
       mineText +
       `<div class="result-reason">结束原因：${reasonText} · 用时 ${st.time.toFixed(0)}s · ${st.standings.length} 辆坦克 · 地图种子 ${b.state.config.seed}` +
       `（同一种子 + 同样的策略 = 完全可复现的对局）</div>` +
-      `<table><tr><th>#</th><th>坦克</th><th>作者</th><th>得分</th><th>击杀</th>${b.state.mode === 'survival' ? '<th title="活到本回合最后一场的次数，每次 +' + engine.WIN_BONUS + ' 分">回合胜</th>' : ''}<th>阵亡</th><th>自灭</th><th title="被熔岩烧毁 / 原地不动被淘汰 / 决胜时刻生命耗尽">熔岩/罚站/决胜</th><th>伤害</th><th>命中率</th><th>道具</th><th></th></tr>${rows}</table>`;
+      `<table><tr><th>#</th><th>坦克</th><th>作者</th><th>得分</th><th>击杀</th>${roundCol ? '<th title="活到最后的本局次数，每次 +' + bonus + ' 分">' + roundCol + '</th>' : ''}<th>阵亡</th><th>自灭</th><th title="被熔岩烧毁 / 原地不动被淘汰 / 决胜时刻生命耗尽">熔岩/罚站/决胜</th><th>伤害</th><th>命中率</th><th>道具</th><th></th></tr>${rows}</table>`;
     $('resultModal').classList.remove('hidden');
   }
 
-  // 得分：限时混战 = 击杀 − 阵亡；淘汰赛 = 击杀 + 每次回合胜利 WIN_BONUS 分（与引擎 scoreOf 一致）
-  function scoreOf(st, t) { return st.mode === 'arena' ? t.kills - t.deaths : t.kills + engine.WIN_BONUS * (t.wins || 0); }
+  // 得分：限时混战 = 击杀 − 阵亡；淘汰赛 = 击杀 + 3 × 回合胜；无限积分 = 击杀 + 1 × 局胜（与引擎 scoreOf 一致）
+  function scoreOf(st, t) {
+    if (st.mode === 'arena') return t.kills - t.deaths;
+    const bonus = (st.config && st.config.winBonus != null) ? st.config.winBonus : engine.WIN_BONUS;
+    return t.kills + bonus * (t.wins || 0);
+  }
   function fmtScore(v) { return (v >= 0 ? '+' : '') + v; }
 
   // ============================================================ 渲染循环

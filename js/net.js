@@ -18,7 +18,7 @@
   const SNAP_HZ = 15;
   const SNAP_MS = 1000 / SNAP_HZ;
   const RENDER_DELAY = SNAP_MS * 2.5;
-  const INPUT_HZ = 30;
+  const INPUT_HZ = 60;
   const PING_EVERY_MS = 5000;
 
   let ws = null;
@@ -157,10 +157,12 @@
     }
     host.innerHTML = roomList.map((r) => (
       '<button class="net-room" data-code="' + r.code + '">' +
-      '<b>' + r.code + '</b><span>' + (r.mode === 'arena' ? '限时混战' : '淘汰赛') + ' · ' + r.tankCount + ' 辆</span>' +
+      '<b>' + r.code + '</b><span>' + modeLabel(r.mode) + ' · ' + r.tankCount + ' 辆</span>' +
       '<em>' + r.players + ' 人 · 房主 ' + escapeHtml(r.host || '—') + '</em></button>'
     )).join('');
   }
+
+  const modeLabel = (mode) => (mode === 'arena' ? '限时混战' : mode === 'score' ? '♾ 无限积分' : '淘汰赛');
 
   function escapeHtml(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -196,6 +198,32 @@
     }
   }
 
+  function renderRoomSettings(room) {
+    const box = $('netRoomSettings');
+    if (!box) return;
+    const editable = room.youAreHost && room.phase !== 'playing' && connected;
+    box.classList.toggle('hidden', !editable);
+    if (!editable) return;
+    box.querySelectorAll('[data-mode]').forEach((btn) => {
+      btn.classList.toggle('on', btn.dataset.mode === room.settings.mode);
+      btn.onclick = () => {
+        if (!roomCode || room.settings.mode === btn.dataset.mode) return;
+        send({ t: 'settings', settings: { mode: btn.dataset.mode } });
+      };
+    });
+    const cap = $('netScoreCap');
+    if (cap && document.activeElement !== cap) cap.value = room.settings.scoreCap || 0;
+    if (cap && !cap.__bound) {
+      cap.__bound = true;
+      cap.addEventListener('change', () => {
+        const v = Math.max(0, Math.min(999, Math.round(Number(cap.value) || 0)));
+        cap.value = v;
+        if (roomCode) send({ t: 'settings', settings: { scoreCap: v } });
+      });
+    }
+    box.classList.toggle('score-mode', room.settings.mode === 'score');
+  }
+
   function renderRoom() {
     const panel = $('netRoom');
     const lobby = $('netLobby');
@@ -211,11 +239,14 @@
       ? room.players.map((p) => playerRow(p, p.id === myId, p.id === room.hostId)).join('')
       : '<div class="net-empty">等待玩家加入…</div>';
     renderAiPicker(room);
-    $('netRoomMeta').textContent = (room.settings.mode === 'arena' ? '限时混战' : '淘汰赛') +
+    renderRoomSettings(room);
+    $('netRoomMeta').textContent = modeLabel(room.settings.mode) +
       ' · ' + room.settings.tankCount + ' 辆（真人最多 ' + room.maxPlayers + '）' +
       (room.settings.mode === 'arena'
         ? ' · ' + room.settings.duration + ' 秒'
-        : ' · ' + room.settings.rounds + ' 回合×' + room.settings.roundTime + ' 秒') +
+        : room.settings.mode === 'score'
+          ? (room.settings.scoreCap > 0 ? ' · 目标 ' + room.settings.scoreCap + ' 分' : ' · 不限分，一直打') + ' · 独存 5 秒结束一局'
+          : ' · ' + room.settings.rounds + ' 回合×' + room.settings.roundTime + ' 秒') +
       (room.settings.lava ? ' · 熔岩 ' + room.settings.lavaSpeed + '×' : ' · 熔岩关闭') +
       (room.phase === 'playing' ? ' · 对局中' : room.phase === 'ended' ? ' · 上一局已结束' : '');
     const me = room.players.find((p) => p.id === myId);
@@ -351,9 +382,10 @@
       mode: cfg.mode, config: {
         mode: cfg.mode, mapSize: cfg.mapSize, seed: cfg.seed, rounds: cfg.rounds, roundTime: cfg.roundTime,
         duration: cfg.duration, items: cfg.items, lava: cfg.lava, lavaSpeed: cfg.lavaSpeed, cols: cfg.cols, rows: cfg.rows,
+        scoreCap: cfg.scoreCap || 0, winBonus: cfg.winBonus != null ? cfg.winBonus : 3, soloHold: cfg.soloHold || 5,
       },
       map: mapMsg ? normalizeMap(mapMsg) : null,
-      zone: null, sudden: null, tanks, byId: {}, bullets: [], items: [], beams: [], events: [],
+      zone: null, sudden: null, solo: null, tanks, byId: {}, bullets: [], items: [], beams: [], events: [],
       result: null,
     };
     for (const t of tanks) state.byId[t.id] = t;
@@ -439,6 +471,7 @@
       ? { level: s.zone[1], maxLevel: s.zone[1], startAt: 0, interval: 0, timer: 0, done: true }
       : { level: s.zone[0], maxLevel: s.zone[1], startAt: 0, interval: s.zone[2], timer: 0 }) : null;
     st.sudden = s.sudden ? { left: s.sudden[0], nextDrain: s.sudden[1], drainEvery: 5 } : null;
+    st.solo = s.solo == null ? null : s.solo;
     // 离散状态（位置由 beforeDraw 插值）
     for (const row of s.tanks || []) {
       const t = st.byId[row[0]];
@@ -512,9 +545,8 @@
         bu.y = r1[3] + (r2b[3] - r1[3]) * alpha;
       }
     }
-    // 时间类倒计时用“最新快照 - 流逝”近似，避免等到下一帧才动
+    // 时间类倒计时用“最新快照 - 流逝”近似，避免等到下一帧才动；熔岩倒计时以快照里的“距下一圈”为准
     const age = (now - snaps[snaps.length - 1].rx) / 1000;
-    if (st.zone && st.zone.interval != null && !st.zone.done) st.zone.timer = clamp(st.zone.interval - age, 0, st.zone.interval);
     if (st.sudden) st.sudden.left = Math.max(0, st.sudden.left - age);
     for (const it of st.items) it.ttl = Math.max(0, it.ttl - age);
     for (const bm of st.beams) bm.ttl = Math.max(0, bm.ttl - age);

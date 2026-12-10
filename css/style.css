@@ -270,3 +270,12 @@ b { color: #fff; }
 .net-ai-item { display: flex; gap: 5px; align-items: center; font-size: 12px; cursor: pointer; }
 .net-ai-item em { font-style: normal; margin-left: auto; font-size: 10px; color: var(--dim); }
 .net-ai-names { font-size: 12px; color: var(--accent); margin-top: 2px; }
+.net-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 2px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; background: rgba(0,0,0,0.18); }
+.net-settings-label { font-size: 12px; color: var(--dim); }
+.net-mode { font: inherit; font-size: 12px; padding: 3px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel2); color: var(--text); cursor: pointer; }
+.net-mode:hover { border-color: var(--accent2); }
+.net-mode.on { background: var(--accent); border-color: var(--accent); color: #241a06; font-weight: 700; }
+.net-cap { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; font-size: 12px; color: var(--dim); }
+.net-cap input { width: 58px; padding: 3px 5px; border-radius: 5px; border: 1px solid var(--line); background: var(--panel2); color: var(--text); font: inherit; font-size: 12px; }
+.net-cap em { font-style: normal; opacity: 0.65; }
+.net-settings:not(.score-mode) .net-cap { opacity: 0.45; }

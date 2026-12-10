@@ -218,6 +218,16 @@
         <span id="netRoomMeta" class="net-status"></span>
       </div>
       <div id="netPlayers" class="net-players"></div>
+      <div id="netRoomSettings" class="net-settings hidden">
+        <span class="net-settings-label">模式</span>
+        <button class="net-mode" data-mode="arena">限时混战</button>
+        <button class="net-mode" data-mode="survival">淘汰赛</button>
+        <button class="net-mode" data-mode="score">♾ 无限积分</button>
+        <label class="net-cap">分数上限
+          <input id="netScoreCap" type="number" min="0" max="999" step="1" value="0" title="0 = 不设上限">
+          <em>0 = 不限</em>
+        </label>
+      </div>
       <div id="netAi" class="net-ai"></div>
       <div id="netLink" class="net-tip net-link" title="点击全选后手动复制"></div>
       <div class="net-tip">把邀请链接发给朋友，对方打开后会自动连接并加入本房间。</div>

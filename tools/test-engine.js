@@ -448,5 +448,34 @@ console.log('[12] 决胜时刻（熔岩收完 → 隔墙消失 → 决出胜者�
   console.log(`  第 ${lastRing.toFixed(1)} 秒熔岩收完，内墙 ${wallsBefore - 4} 面全部消失；之后每 5 秒全场掉血，${drainTimes.length} 次后决出胜者；沙箱地图同步正常`);
 }
 
+// 13) 无限积分模式：击杀 +1、独存 5 秒才结束本局、自动下一局、可选分数上限
+console.log('[13] 无限积分模式规则');
+{
+  const mk = (cap) => E.createMatch({ mode: 'score', mapSize: 'medium', seed: 77, roundTime: 20, scoreCap: cap, tanks: [{ name: 'A' }, { name: 'B' }] });
+  const run = (s, sec) => { for (let i = 0; i < Math.round(sec * E.TICK_RATE); i++) E.step(s, null); };
+  const s = mk(0);
+  check(s.mode === 'score' && s.config.winBonus === 1 && s.config.soloHold === 5, '无限积分：胜利 +1 分、独存判定 5 秒');
+  run(s, 1);
+  check(s.phase === 'playing', '无限积分：开局 1 秒仍在进行');
+  s.tanks[1].alive = false; s.tanks[1].hp = 0;     // 模拟 B 阵亡
+  run(s, 4.5);
+  check(s.phase === 'playing', `无限积分：独存 4.5 秒还不该结束（实际 ${s.phase}）`);
+  run(s, 0.8);
+  check(s.phase === 'roundEnd' && s.tanks[0].wins === 1 && E.scoreOf(s, s.tanks[0]) === 1, '无限积分：独存 5 秒结束本局，幸存者 +1 分');
+  const wallsSig = JSON.stringify(s.map.walls.slice(4, 7));   // 前 4 面是固定的边界墙
+  run(s, 2.6);
+  check(s.round === 2 && s.phase === 'playing' && s.soloTimer === 0, '无限积分：2.5 秒后自动开下一局');
+  check(JSON.stringify(s.map.walls.slice(4, 7)) !== wallsSig, '无限积分：下一局地图重新生成');
+  const c = mk(1);
+  c.tanks[1].alive = false; c.tanks[1].hp = 0;
+  run(c, 5.2);
+  check(c.phase === 'over' && c.endReason === 'score' && c.result.standings[0].score === 1, '无限积分：到达分数上限后整场结束');
+  const v = E.createMatch({ mode: 'survival', mapSize: 'medium', seed: 5, rounds: 1, roundTime: 30, tanks: [{ name: 'A' }, { name: 'B' }] });
+  v.tanks[1].alive = false; v.tanks[1].hp = 0;
+  E.step(v, null);
+  check(v.phase === 'roundEnd' && E.scoreOf(v, v.tanks[0]) === 3, '淘汰赛规则未被改动（独存立即结束、+3 分）');
+  console.log('  击杀 +1、独存 5 秒结算、自动下一局与分数上限都正常，淘汰赛行为不变');
+}
+
 console.log(failures ? `\n共 ${failures} 项失败` : '\n全部通过 ✓');
 process.exit(failures ? 1 : 0);
