@@ -230,7 +230,7 @@ pixel-tank-arena/
 │   ├── sprites.js          像素素材
 │   ├── app.js              界面逻辑（大厅、编队、策略库、编辑器、对战页）
 │   └── net.js              联机客户端（房间、快照镜像、输入上报）
-├── strategies/             内置策略（11 个）
+├── strategies/             内置策略（12 个）
 ├── tools/
 │   ├── simulate.js         命令行批量模拟器
 │   ├── test-engine.js      引擎自检
