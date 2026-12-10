@@ -186,6 +186,8 @@ function onTick(me, world, api) {
 
 自定义策略在页面「策略库」中新建或导入，保存在浏览器本地存储中。
 
+想**让其他 AI（GPT / Claude / Gemini……）替你写策略**：把 `RULES.md` 全文 + [`docs/AI-STRATEGY-BRIEF.md`](docs/AI-STRATEGY-BRIEF.md) 里的提示词发给它即可；该文档还包含命名约定（用模型名作 `name`）、导入步骤和验收标准。
+
 ## 命令行工具
 
 ```bash
