@@ -140,9 +140,24 @@ function getRaw(rawPath) {
     ok('玩家加入后房间人数为 2', roomBoth.room.players.length === 2);
     ok('新玩家默认未准备', roomBoth.room.players.some((p) => p.id === B.msgs.find((m) => m.t === 'welcome').id && !p.ready));
 
+    // 房间聊天（发送者自己也会收到广播）
+    B.send({ t: 'chat', text: '  你好   世界  ' });
+    const chatSelf = await B.wait((m) => m.t === 'chat', 2000, 'chat 回显');
+    const chatPeer = await A.wait((m) => m.t === 'chat', 2000, 'chat 广播');
+    ok('聊天空白被整理', chatSelf.text === '你好 世界', JSON.stringify(chatSelf.text));
+    ok('聊天广播给同房间玩家', chatPeer.text === '你好 世界' && chatPeer.from === '测试B', JSON.stringify(chatPeer));
+    A.send({ t: 'chat', text: '太快了吗' });
+    A.send({ t: 'chat', text: '再来一条' });
+    const chatErr = await A.wait((m) => m.t === 'err' && /太快/.test(m.msg), 2000, 'chat 限流');
+    ok('聊天限流（0.5 秒 1 条）', !!chatErr);
+    await sleep(600);
+    A.send({ t: 'chat', text: '限流之后' });
+    const chatOk = await B.wait((m) => m.t === 'chat' && m.text === '限流之后', 2000, 'chat 恢复');
+    ok('限流结束后可继续发言', !!chatOk);
+
     // 未准备时拒绝开局
     A.send({ t: 'start' });
-    const err = await A.wait((m) => m.t === 'err', 2000, 'err');
+    const err = await A.wait((m) => m.t === 'err' && /准备/.test(m.msg), 2000, 'err');
     ok('有玩家未准备时拒绝开局', /准备/.test(err.msg), err.msg);
 
     // 准备 → 开局

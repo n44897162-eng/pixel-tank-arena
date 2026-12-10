@@ -37,6 +37,7 @@
   let rtt = 0;
   let pingSentAt = 0;
   let pingTimer = 0;
+  const chatLines = [];
   let roomListTimer = 0;
   let inputTimer = 0;
   let aim = { x: NaN, y: NaN, fire: false };
@@ -127,7 +128,13 @@
     };
     ws.onclose = () => {
       connected = false;
-      if (battle) { const b = battle; battle = null; try { App.internal.endBattle(); } catch (err) {} toast('与服务器断开连接，对局已结束', 'err'); }
+      if (inputTimer) { clearInterval(inputTimer); inputTimer = 0; }
+      if (battle) {
+        const b = battle; battle = null;
+        if (b.interpTimer) { clearInterval(b.interpTimer); b.interpTimer = 0; }
+        try { App.internal.endBattle(); } catch (err) {}
+        toast('与服务器断开连接，对局已结束', 'err');
+      }
       setStatus(everConnected ? '连接已断开' : '连不上服务器', 'bad');
       updateUi();
     };
@@ -309,6 +316,9 @@
         room = msg.room;
         roomCode = room.code;
         updateUi();
+        break;
+      case 'chat':
+        onChat(msg);
         break;
       case 'left':
         room = null; roomCode = '';
@@ -553,6 +563,53 @@
     b.lastFrameAt = now;
   }
 
+  // ============================================================ 房间聊天
+  function escHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+  function renderChat() {
+    const host = $('netChatLog');
+    if (!host) return;
+    host.innerHTML = chatLines.length
+      ? chatLines.slice(-30).map((m) => `<div class="net-chat-line"><b>${escHtml(m.from)}</b>${escHtml(m.text)}</div>`).join('')
+      : '<div class="net-empty">还没有人说话，打个招呼吧</div>';
+    host.scrollTop = host.scrollHeight;
+  }
+
+  function pushChat(from, text) {
+    chatLines.push({ from, text });
+    while (chatLines.length > 60) chatLines.shift();
+    renderChat();
+  }
+
+  function onChat(msg) {
+    const from = msg.from || '玩家', text = String(msg.text || '').slice(0, 120);
+    if (!text) return;
+    pushChat(from, text);
+    if (battle) toast(`💬 ${from}：${text}`);
+  }
+
+  function sendChat(text) {
+    const s = String(text || '').trim().slice(0, 120);
+    if (!s || !roomCode) return;
+    send({ t: 'chat', text: s });
+  }
+
+  function bindChat() {
+    const input = $('netChatInput'), btn = $('netChatSend');
+    if (input && !input.__chatBound) {
+      input.__chatBound = true;
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); sendChat(input.value); input.value = ''; }
+      });
+    }
+    if (btn && !btn.__chatBound) { btn.__chatBound = true; btn.addEventListener('click', () => { sendChat(input && input.value); if (input) input.value = ''; }); }
+    document.querySelectorAll('.net-quick').forEach((el) => {
+      if (el.__chatBound) return;
+      el.__chatBound = true;
+      el.addEventListener('click', () => sendChat(el.dataset.text || el.textContent));
+    });
+  }
+
   // ============================================================ 结算
   function onOver(b, msg) {
     if (b.interpTimer) { clearInterval(b.interpTimer); b.interpTimer = 0; }
@@ -677,6 +734,7 @@
     const m = $('netModal');
     if (!m) return;
     m.classList.remove('hidden');
+    renderChat();
     if (!roomListTimer) {
       // 房间列表每 3 秒自动刷新一次（只在“还没进房间”时发，避免打扰）
       roomListTimer = setInterval(() => {
@@ -695,6 +753,7 @@
   function init() {
     const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
     bind('netConnect', () => { if (connected) disconnect(); else connect(); });
+    bindChat();
     bind('netCreate', createRoom);
     bind('netJoin', () => joinRoom($('netCode').value));
     bind('netRefresh', () => send({ t: 'rooms' }));

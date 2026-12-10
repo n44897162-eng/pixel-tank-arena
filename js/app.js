@@ -1122,8 +1122,8 @@ function onTick(me, world, api) {
       if (!brain.error) return;
       b.stoppedSet[t.id] = true;
       b.feed.unshift({
-        time: b.state.time,
-        html: `⚠ <b>${esc(t.name)}</b> 的策略已停用（报错 ${brain.errors} 次 / 超时 ${brain.timeouts} 次）：${esc(brain.error)}`,
+        t: b.state.time,
+        html: `<span class="t">${fmtTime(b.state.time)}</span>⚠ <b>${esc(t.name)}</b> 的策略已停用（报错 ${brain.errors} 次 / 超时 ${brain.timeouts} 次）：${esc(brain.error)}`,
       });
     });
   }

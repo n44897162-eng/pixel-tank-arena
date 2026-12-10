@@ -252,6 +252,19 @@
       <div id="netAi" class="net-ai"></div>
       <div id="netLink" class="net-tip net-link" title="点击全选后手动复制"></div>
       <div class="net-tip">把邀请链接发给朋友，对方打开后会自动连接并加入本房间。</div>
+      <div class="net-chat">
+        <div id="netChatLog" class="net-chat-log"><div class="net-empty">还没有人说话，打个招呼吧</div></div>
+        <div class="net-chat-row">
+          <input id="netChatInput" class="net-input" maxlength="120" placeholder="说点什么…（回车发送，对局中以弹幕显示）">
+          <button id="netChatSend" class="btn tiny">发送</button>
+        </div>
+        <div class="net-quick-row">
+          <button class="net-quick btn tiny ghost" data-text="👍">👍</button>
+          <button class="net-quick btn tiny ghost" data-text="开打！">开打！</button>
+          <button class="net-quick btn tiny ghost" data-text="手下留情">手下留情</button>
+          <button class="net-quick btn tiny ghost" data-text="再来一局？">再来一局？</button>
+        </div>
+      </div>
       <div class="net-row">
         <button id="netReady" class="btn accent">准备</button>
         <button id="netStart" class="btn primary hidden">开始对局</button>

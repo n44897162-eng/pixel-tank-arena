@@ -292,3 +292,15 @@ b { color: #fff; }
 .fill-pool-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; max-height: 168px; overflow: auto; padding-right: 4px; }
 .fill-pool-item { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
 .fill-pool-item input { accent-color: var(--accent, #ffcd75); }
+
+/* 房间聊天 */
+.net-chat { display: grid; gap: 6px; margin-top: 8px; }
+.net-chat-log {
+  max-height: 132px; overflow-y: auto; display: grid; gap: 3px;
+  padding: 8px; background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.06);
+  font-size: 13px; line-height: 1.45;
+}
+.net-chat-line b { color: var(--accent); margin-right: 6px; }
+.net-chat-row { display: flex; gap: 6px; }
+.net-chat-row .net-input { flex: 1; }
+.net-quick-row { display: flex; gap: 6px; flex-wrap: wrap; }

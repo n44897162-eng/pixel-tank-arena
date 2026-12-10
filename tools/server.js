@@ -26,7 +26,7 @@ const { attachWebSocket } = require('./net/ws');
 const { loadBuiltins, createBot } = require('./net/bots');
 
 const ROOT = path.join(__dirname, '..');
-const VERSION = '1.4.4';
+const VERSION = '1.4.5';
 const TICK = 30;                                  // 服务器模拟频率（与游戏引擎一致）
 const SNAPSHOT_EVERY = 2;                         // 每 2 个 tick 发一次快照
 const SNAPSHOT_HZ = TICK / SNAPSHOT_EVERY;        // = 15Hz
@@ -207,6 +207,8 @@ function leaveRoom(client, reason) {
   pushRoomList();
 }
 function takeOverWithBot(room, tankId) {
+  // 大场面房间本来就不跑沙箱策略，接管也交给简易 AI（否则会白编译一个用不上的 bot）
+  if (room.swarm) return '简易 AI';
   const state = room.state;
   const idx = state.tanks.findIndex((t) => t.id === tankId);
   if (idx < 0) return '';
@@ -559,6 +561,16 @@ function handleMessage(client, text) {
       send(client, { t: 'left' });
       pushRoomList();
       break;
+    case 'chat': {
+      if (!room) return;
+      const text = String(msg.text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (!text) return;
+      const now = Date.now();
+      if (now - (client.lastChatAt || 0) < 500) { send(client, { t: 'err', msg: '发得太快了，稍等一下' }); return; }
+      client.lastChatAt = now;
+      broadcast(room, { t: 'chat', from: client.name || ('玩家' + client.id), text, at: now });
+      break;
+    }
     case 'ready': {
       if (!room) return;
       client.ready = !!msg.on;
