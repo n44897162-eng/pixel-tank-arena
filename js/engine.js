@@ -39,7 +39,7 @@ function createTankEngine() {
     bulletRadius: 1.5,
     bulletSpeed: 120,     // 子弹速度 px/s
     bulletLife: 9,        // 子弹最长存活秒数
-    bulletBounces: 2,     // 子弹可反弹次数（再一次撞墙则消失）
+    bulletBounces: 6,     // 子弹可反弹次数（再撞一次墙则消失）
     fireCooldown: 0.35,   // 射击间隔
     maxBullets: 3,        // 单辆坦克同时在场的子弹上限
     selfHitGrace: 0.25,   // 自己的子弹在这段时间内不会打到自己

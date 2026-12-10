@@ -26,7 +26,7 @@ const { attachWebSocket } = require('./net/ws');
 const { loadBuiltins, createBot } = require('./net/bots');
 
 const ROOT = path.join(__dirname, '..');
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const TICK = 30;                                  // 服务器模拟频率（与游戏引擎一致）
 const SNAPSHOT_EVERY = 2;                         // 每 2 个 tick 发一次快照
 const SNAPSHOT_HZ = TICK / SNAPSHOT_EVERY;        // = 15Hz
@@ -50,6 +50,9 @@ const engine = require(path.join(ROOT, 'js', 'engine.js'))();
 const runtime = require(path.join(ROOT, 'js', 'runtime.js'))();
 runtime.useEngine(engine);
 const BUILTINS = loadBuiltins();
+const BUILTIN_BY_ID = {};
+for (const b of BUILTINS) BUILTIN_BY_ID[b.id] = b;
+const BUILTIN_LIST = BUILTINS.map((b) => ({ id: b.id, name: b.name, author: b.author || 'AI' }));
 
 // ------------------------------------------------------------------ 静态站点
 const TYPES = {
@@ -138,6 +141,7 @@ function sanitizeSettings(s) {
     rounds: clamp(int(src.rounds) || 3, 1, 20),
     roundTime: clamp(num(src.roundTime) || 60, 15, 600),
     duration: clamp(num(src.duration) || 180, 30, 1800),
+    ai: Array.isArray(src.ai) ? src.ai.filter((id) => typeof id === 'string' && BUILTIN_BY_ID[id]).slice(0, 40) : [],
   };
 }
 
@@ -216,7 +220,7 @@ function startMatch(room) {
   if (!humans.length) return;
   const s = room.settings;
   const total = Math.max(2, s.tankCount);
-  const picks = shuffle(BUILTINS);
+  const picks = shuffle(s.ai && s.ai.length ? s.ai.map((id) => BUILTIN_BY_ID[id]).filter(Boolean) : BUILTINS);
   const names = {};
   const tankCfgs = humans.map((c) => ({ name: c.name, author: '玩家' }));
   const botEntries = [];
@@ -456,7 +460,7 @@ function handleMessage(client, text) {
   switch (msg.t) {
     case 'hello': {
       client.name = cleanName(msg.name, '玩家' + client.id);
-      send(client, { t: 'welcome', id: client.id, name: client.name, server: CFG.name, version: VERSION, rooms: roomsPublic() });
+      send(client, { t: 'welcome', id: client.id, name: client.name, server: CFG.name, version: VERSION, rooms: roomsPublic(), ais: BUILTIN_LIST });
       break;
     }
     case 'ping':
@@ -509,6 +513,13 @@ function handleMessage(client, text) {
     case 'ready': {
       if (!room) return;
       client.ready = !!msg.on;
+      pushRoomInfo(room);
+      break;
+    }
+    case 'ai': {
+      if (!room || room.phase === 'playing') return;
+      if (client.id !== room.hostId) { send(client, { t: 'err', msg: '只有房主能选择电脑策略' }); return; }
+      room.settings.ai = sanitizeSettings(Object.assign({}, room.settings, { ai: msg.ids })).ai;
       pushRoomInfo(room);
       break;
     }

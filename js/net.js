@@ -30,6 +30,7 @@
   let room = null;          // 服务器下发的 room 快照
   let roomCode = '';
   let roomList = [];
+  let aiList = [];   // 服务器内置策略清单（欢迎消息里下发）
   let pendingStart = null;  // 收到 start 但还没收到地图
   let startInfo = null;     // {tanks[], config, you}
   let battle = null;        // 联机对局运行时
@@ -172,6 +173,29 @@
       '<span class="tag">' + (host ? '无需准备' : (p.ready ? '已准备' : '未准备')) + '</span></div>';
   }
 
+  function renderAiPicker(room) {
+    const box = $('netAi');
+    if (!box) return;
+    const chosen = (room.settings.ai || []).slice();
+    if (room.youAreHost && room.phase !== 'playing') {
+      const all = !chosen.length;
+      box.innerHTML = '<div class="net-ai-title">电脑玩家策略<span>' + (all ? '不勾选 = 全部随机' : '已选 ' + chosen.length + ' 种') + '</span></div>' +
+        '<div class="net-ai-list">' + aiList.map((a) =>
+          '<label class="net-ai-item"><input type="checkbox" value="' + escapeHtml(a.id) + '"' + (all || chosen.indexOf(a.id) >= 0 ? ' checked' : '') + '>' +
+          '<span>' + escapeHtml(a.name) + '</span><em>' + escapeHtml(a.author || 'AI') + '</em></label>').join('') + '</div>';
+      box.querySelectorAll('input').forEach((cb) => cb.addEventListener('change', () => {
+        if (!roomCode) return;
+        const ids = Array.prototype.map.call(box.querySelectorAll('input:checked'), (x) => x.value);
+        send({ t: 'ai', ids });
+      }));
+    } else {
+      const names = aiList.filter((a) => chosen.indexOf(a.id) >= 0).map((a) => a.name);
+      box.innerHTML = names.length
+        ? '<div class="net-ai-title">电脑玩家策略</div><div class="net-ai-names">' + escapeHtml(names.join('、')) + '</div>'
+        : '';
+    }
+  }
+
   function renderRoom() {
     const panel = $('netRoom');
     const lobby = $('netLobby');
@@ -186,6 +210,7 @@
     $('netPlayers').innerHTML = room.players.length
       ? room.players.map((p) => playerRow(p, p.id === myId, p.id === room.hostId)).join('')
       : '<div class="net-empty">等待玩家加入…</div>';
+    renderAiPicker(room);
     $('netRoomMeta').textContent = (room.settings.mode === 'arena' ? '限时混战' : '淘汰赛') +
       ' · ' + room.settings.tankCount + ' 辆（真人最多 ' + room.maxPlayers + '）' +
       (room.settings.mode === 'arena'
@@ -241,6 +266,7 @@
         myId = msg.id;
         if (msg.name) myName = msg.name;
         if (!roomCode && msg.rooms) roomList = msg.rooms;
+        if (msg.ais) aiList = msg.ais;
         updateUi();
         if (pendingJoin && !roomCode) { const code = pendingJoin; pendingJoin = ''; joinRoom(code); }
         break;

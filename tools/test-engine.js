@@ -113,7 +113,7 @@ console.log('[4] getView 视图字段');
   check(view.enemies.every(e => typeof e.x === 'number' && typeof e.angle === 'number'), '敌人字段缺失');
   E.step(state, [{ move: 1, turn: 1, fire: true }, null, null]);
   const v2 = E.getView(state, 1);
-  check(v2.bullets.length === 1 && v2.bullets[0].owner === 1 && v2.bullets[0].bounces === 2, '开火后视图应包含 1 发自己的子弹');
+  check(v2.bullets.length === 1 && v2.bullets[0].owner === 1 && v2.bullets[0].bounces === E.PHYS.bulletBounces, '开火后视图应包含 1 发自己的子弹');
 }
 
 // 5) 纯引擎性能
