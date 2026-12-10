@@ -59,7 +59,7 @@ row('报错上限', '150 次');
 row('单次 onTick 时间预算', '150 毫秒');
 
 has('一格 32 像素'); has('小 19×11、中 25×15、大 31×19'); has('墙体厚 4 像素');
-check(E.MAX_TANKS === 40 && new RegExp('2～' + E.MAX_TANKS + ' 辆').test(doc), `文档应写明最多 ${E.MAX_TANKS} 辆`);
+check(E.MAX_TANKS === 60 && new RegExp('2～' + E.MAX_TANKS + ' 辆').test(doc), `文档应写明最多 ${E.MAX_TANKS} 辆`);
 has(`离开锚点 ${P.idleRadius} 像素`);
 has(`原地不动满 ${P.idleWarn} 秒`);
 has(`原地不动满 ${P.idleBurn} 秒`);

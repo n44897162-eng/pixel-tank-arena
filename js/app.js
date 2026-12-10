@@ -144,8 +144,21 @@ function onTick(me, world, api) {
       syncRosterLength(); renderRoster(); saveSettings(); saveRoster();
     });
     $('inpTankCap').addEventListener('change', (e) => {
-      App.settings.tankCap = setTankCount(+e.target.value, engine.MAX_TANKS);   // 上限本身 2～40
+      const raw = String(e.target.value || '').trim();
+      const n = Math.round(+raw);
+      if (raw === '' || !isFinite(n)) { renderSettings(); return; }   // 清空/乱填：恢复原值
+      const max = engine.MAX_TANKS;
+      App.settings.tankCap = setTankCount(n, max);                    // 上限本身 2～MAX_TANKS
+      if (n > max) toast(`坦克数量上限最多 ${max} 辆`);
       if (App.settings.tankCount > App.settings.tankCap) App.settings.tankCount = App.settings.tankCap;
+      syncRosterLength(); renderRoster(); renderSettings(); saveSettings(); saveRoster();
+    });
+    $('tankPresets').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-n]');
+      if (!btn) return;
+      const n = +btn.dataset.n;
+      App.settings.tankCap = Math.max(App.settings.tankCap, n);       // 档位超过当前上限时自动抬高上限
+      App.settings.tankCount = setTankCount(n, App.settings.tankCap);
       syncRosterLength(); renderRoster(); renderSettings(); saveSettings(); saveRoster();
     });
     $('btnStart').addEventListener('click', () => startBattle());
@@ -193,6 +206,7 @@ function onTick(me, world, api) {
     $('inpTankCap').value = s.tankCap;
     $('lblTankCount').textContent = s.tankCount + (isHuman() ? '（含你，AI 占 ' + (s.tankCount - 1) + ' 辆）' : '');
     $('lblTankCap').textContent = s.tankCap;
+    for (const btn of $('tankPresets').children) btn.classList.toggle('active', +btn.dataset.n === s.tankCount);
     const sp = s.lavaSpeed || 1;
     $('inpLavaSpeed').value = sp;
     $('lblLavaSpeed').textContent = String(sp) + '×';

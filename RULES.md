@@ -41,7 +41,7 @@
 - 完整规则、全部 api、字段含义见下面的《像素坦克竞技场 · 策略开发规则》。
 ```
 
-策略的评定方式：把同一个策略放进 2～40 辆坦克的混战里跑若干局，比较场均得分（`tools/simulate.js` 就是做这个的）。
+策略的评定方式：把同一个策略放进 2～60 辆坦克的混战里跑若干局，比较场均得分（`tools/simulate.js` 就是做这个的）。
 
 ---
 
@@ -580,7 +580,7 @@ node tools/simulate.js strategies/hunter.js strategies/sniper.js \
 # 关掉熔岩 / 关掉道具 / 放宽单次思考时间 / 输出 JSON
 node tools/simulate.js strategies/hunter.js --no-lava --no-items --timeout 300 --json
 
-# 整目录所有策略一起上（最多 40 辆）
+# 整目录所有策略一起上（最多 60 辆）
 node tools/simulate.js --all
 ```
 

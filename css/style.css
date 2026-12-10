@@ -279,3 +279,7 @@ b { color: #fff; }
 .net-cap input { width: 58px; padding: 3px 5px; border-radius: 5px; border: 1px solid var(--line); background: var(--panel2); color: var(--text); font: inherit; font-size: 12px; }
 .net-cap em { font-style: normal; opacity: 0.65; }
 .net-settings:not(.score-mode) .net-cap { opacity: 0.45; }
+
+/* 坦克数量档位 */
+.tank-presets { margin: 6px 0 2px; }
+.tank-presets button { padding: 3px 8px; font-size: 12px; }

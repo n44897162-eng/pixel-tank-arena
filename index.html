@@ -13,7 +13,7 @@
   <header class="topbar">
     <div>
       <div class="logo">▦ 像素坦克竞技场</div>
-      <div class="subtitle">AI 策略自动对战 · 1–40 辆坦克 · 随机迷宫 · 子弹反弹 · 随机道具 · 人机对战</div>
+      <div class="subtitle">AI 策略自动对战 · 1–60 辆坦克 · 随机迷宫 · 子弹反弹 · 随机道具 · 人机对战</div>
     </div>
     <div class="topbar-actions">
       <button id="btnRules" class="btn ghost">📖 规则与 API</button>
@@ -67,11 +67,19 @@
         <input id="inpSeed" type="text" placeholder="例如 42 / my-seed">
       </div>
       <div class="field">
-        <label>坦克数量：<b id="lblTankCount">6</b> / <span id="lblTankCap">40</span> <span class="hint">拖动滑块，上限可改</span></label>
-        <input id="inpTankCount" type="range" min="2" max="40" value="6">
+        <label>坦克数量：<b id="lblTankCount">6</b> / <span id="lblTankCap">40</span> <span class="hint">拖动滑块，或点下面的档位</span></label>
+        <input id="inpTankCount" type="range" min="2" max="60" value="6">
+        <div class="seg tank-presets" id="tankPresets">
+          <button data-n="2">1v1</button>
+          <button data-n="10">10</button>
+          <button data-n="20">20</button>
+          <button data-n="30">30</button>
+          <button data-n="40">40</button>
+          <button data-n="60">60</button>
+        </div>
         <div class="field-inline">
-          <span class="hint">上限</span>
-          <input id="inpTankCap" type="number" min="2" max="40" step="1" value="40">
+          <span class="hint">上限（2–60，可自定义）</span>
+          <input id="inpTankCap" type="number" min="2" max="60" step="1" value="40">
         </div>
       </div>
       <button id="btnStart" class="btn primary big">▶ 开始对战</button>
