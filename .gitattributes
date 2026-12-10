@@ -1,0 +1,10 @@
+# 统一换行符，避免 Windows 检出后自检脚本被 CRLF 影响
+* text=auto eol=lf
+
+# VBScript 必须用 CRLF
+*.vbs text eol=crlf
+
+# 二进制
+*.ico binary
+*.png binary
+*.jpg binary

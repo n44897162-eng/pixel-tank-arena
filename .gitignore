@@ -1,0 +1,12 @@
+node_modules/
+dist/
+build/
+.vscode/
+.idea/
+*.log
+*.zip
+*.local.json
+tools/server.config.local.json
+Thumbs.db
+.DS_Store
+Desktop.ini
