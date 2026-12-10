@@ -1010,6 +1010,7 @@ function onTick(me, world, api) {
       engine.step(b.state, actions);
       renderer.handleEvents(b.state.events);
       processEvents(b.state.events);
+      reportBrainStops(b);
       nextTickAt += tickMs();
       if (nextTickAt < performance.now() - 150) nextTickAt = performance.now() + tickMs();
     }
@@ -1109,6 +1110,24 @@ function onTick(me, world, api) {
   function setStyle(el, prop, v) { const k = '__s_' + prop; if (el[k] !== v) { el[k] = v; el.style[prop] = v; } }
 
   let feedHead = null, feedBattle = null;
+  // 策略被停用（报错/超时过多）时，往战报里写一条，避免只看到一个 ⛔ 不知道为什么
+  function reportBrainStops(b) {
+    if (!b || !b.brains || !b.state) return;
+    if (!b.stoppedSet) b.stoppedSet = {};
+    b.brains.forEach((brain, i) => {
+      const t = b.state.tanks[i];
+      if (!t || !brain || !brain.dead) return;
+      if (b.stoppedSet[t.id]) return;
+      if (b.humanId && t.id === b.humanId) return;
+      if (!brain.error) return;
+      b.stoppedSet[t.id] = true;
+      b.feed.unshift({
+        time: b.state.time,
+        html: `⚠ <b>${esc(t.name)}</b> 的策略已停用（报错 ${brain.errors} 次 / 超时 ${brain.timeouts} 次）：${esc(brain.error)}`,
+      });
+    });
+  }
+
   function renderFeed() {
     const b = App.battle;
     const host = $('feedBody');
@@ -1158,6 +1177,13 @@ function onTick(me, world, api) {
       const warn = (brain && (brain.errors || brain.timeouts)) ? `<span class="warn">⚠${brain.errors + brain.timeouts}</span>` : '';
       const stop = brain && brain.dead ? '<span class="dead">⛔</span>' : '';
       setHtml(r.flags, warn + stop);
+      const tip = brain && (brain.error || brain.dead)
+        ? `报错 ${brain.errors} 次 · 超时 ${brain.timeouts} 次${brain.error ? '\n' + brain.error : ''}`
+        : '';
+      if (r.flags.__tip !== tip) {
+        r.flags.__tip = tip;
+        if (tip) r.flags.title = tip; else r.flags.removeAttribute('title');
+      }
       const sel = b.selectedId === s.id;
       if (r.tr.__sel !== sel) { r.tr.__sel = sel; r.tr.classList.toggle('sel', sel); }
     }

@@ -86,6 +86,7 @@
       this.error = '';
       this.errors = 0;
       this.timeouts = 0;
+      this.timeoutStreak = 0;
       this.lastAction = null;
       this.lastDebug = [];
       this.lastLogs = [];
@@ -139,8 +140,17 @@
         this.pending = { resolve };
         this.timer = setTimeout(() => {
           this.timeouts++;
-          this.fail('onTick 超时 ' + THINK_TIMEOUT + 'ms（疑似死循环或计算量过大），策略已终止');
-          resolve(null);
+          this.timeoutStreak++;
+          const p = this.pending;
+          this.pending = null;
+          // 标签页在后台时定时器会被浏览器节流，一到 150ms 就杀策略会误伤整场；
+          // 另外偶发的一次卡顿也不该直接停用，连续 3 次（约 450ms）才算死循环。
+          if (p && (this.timeoutStreak < 3 || (typeof document !== 'undefined' && document.hidden))) {
+            p.resolve(null);
+            return;
+          }
+          if (p) p.resolve(null);
+          this.fail('onTick 连续超时 ' + THINK_TIMEOUT + 'ms × 3（疑似死循环或计算量过大），策略已终止');
         }, THINK_TIMEOUT);
         this.worker.postMessage({ t: 'tick', view, debug: !!debug });
       });
@@ -159,6 +169,7 @@
       this.lastAction = m.action;
       this.lastDebug = m.debug || [];
       this.lastLogs = m.logs || [];
+      this.timeoutStreak = 0;
       p.resolve(m.action);
     }
 
@@ -183,6 +194,7 @@
       this.error = '';
       this.errors = 0;
       this.timeouts = 0;
+      this.timeoutStreak = 0;
       this.lastAction = null;
       this.lastDebug = [];
       this.lastLogs = [];
