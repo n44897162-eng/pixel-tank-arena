@@ -4,6 +4,14 @@
   "description": "像素坦克竞技场 —— 用 JavaScript 策略开坦克对战的小游戏，支持 AI 对战、人机对战与局域网联机",
   "private": false,
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/n44897162-eng/pixel-tank-arena.git"
+  },
+  "homepage": "https://github.com/n44897162-eng/pixel-tank-arena#readme",
+  "bugs": {
+    "url": "https://github.com/n44897162-eng/pixel-tank-arena/issues"
+  },
   "engines": {
     "node": ">=22"
   },
