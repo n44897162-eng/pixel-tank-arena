@@ -98,6 +98,15 @@
         <button id="btnFillRandom" class="btn small">🎲 随机填充</button>
         <button id="btnClearRoster" class="btn small ghost">清空</button>
       </div>
+      <details id="fillPoolBox" class="fill-pool">
+        <summary>随机填充组 <span id="fillPoolCount" class="hint"></span></summary>
+        <div class="fill-pool-actions">
+          <button id="btnFillPoolAll" class="btn tiny ghost">全选</button>
+          <button id="btnFillPoolNone" class="btn tiny ghost">全不选</button>
+          <span class="hint">随机填充只会从勾选的策略里挑，同一策略可以重复出现</span>
+        </div>
+        <div id="fillPoolList" class="fill-pool-list"></div>
+      </details>
     </section>
 
     <!-- 策略库 -->

@@ -71,7 +71,7 @@ function onTick(me, world, api) {
     }
     App.customs = LS.get('pta.customs.v1', []);
     App.settings = Object.assign(
-      { mapSize: 'medium', mode: 'arena', duration: 180, rounds: 5, roundTime: 60, items: true, lava: true, lavaSpeed: 1, tankCount: 6, tankCap: 40, seed: '', speed: 1 },
+      { mapSize: 'medium', mode: 'arena', duration: 180, rounds: 5, roundTime: 60, items: true, lava: true, lavaSpeed: 1, tankCount: 6, tankCap: 40, seed: '', speed: 1, fillPool: null },
       LS.get('pta.settings.v1', {})
     );
     // 旧版本保存的设置可能越界（比如上限改小后坦克数还很大），启动时统一夹到合法范围
@@ -79,6 +79,12 @@ function onTick(me, world, api) {
     App.settings.tankCount = Math.max(2, Math.min(Math.min(App.settings.tankCap, engine.MAX_TANKS), Math.round(+App.settings.tankCount || 6)));
     App.settings.lavaSpeed = Math.max(0.5, Math.min(3, +App.settings.lavaSpeed || 1));
     if (['arena', 'survival', 'human'].indexOf(App.settings.mode) < 0) App.settings.mode = 'arena';
+    // 随机填充组：null = 全部策略；数组 = 只从这些 id 里挑（空数组 = 一个都没选）
+    if (Array.isArray(App.settings.fillPool)) {
+      App.settings.fillPool = App.settings.fillPool.filter((x) => typeof x === 'string');
+    } else {
+      App.settings.fillPool = null;
+    }
     App.roster = LS.get('pta.roster.v1', null) || ['b:猎手', 'b:疯狗', 'b:狙击手', 'b:哨兵', 'b:新兵', 'random'];
     syncRosterLength();
 
@@ -226,11 +232,67 @@ function onTick(me, world, api) {
     }
   }
 
+  // 随机填充组：返回本次可被随机选中的策略列表
+  function effectiveFillPool() {
+    const all = allStrategies();
+    if (!Array.isArray(App.settings.fillPool)) return all;
+    const picked = new Set(App.settings.fillPool);
+    return all.filter((s) => picked.has(s.id));
+  }
+
+  function updateFillPoolCount() {
+    const all = allStrategies().length, n = effectiveFillPool().length;
+    const el = $('fillPoolCount');
+    if (el) el.textContent = `已选 ${n} / ${all} 个策略`;
+  }
+
+  function renderFillPool() {
+    const host = $('fillPoolList');
+    if (!host) return;
+    const all = allStrategies();
+    const picked = new Set(effectiveFillPool().map((s) => s.id));
+    host.innerHTML = '';
+    for (const s of all) {
+      const row = document.createElement('label');
+      row.className = 'fill-pool-item';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = s.id;
+      cb.checked = picked.has(s.id);
+      cb.addEventListener('change', () => {
+        // 第一次手动勾选时，把“全部”落成一份显式名单
+        const cur = new Set(effectiveFillPool().map((x) => x.id));
+        if (cb.checked) cur.add(s.id); else cur.delete(s.id);
+        App.settings.fillPool = Array.from(cur);
+        saveSettings();
+        renderFillPool();
+      });
+      const name = document.createElement('span');
+      name.textContent = s.name + (s.author ? `（${s.author}）` : '');
+      row.appendChild(cb);
+      row.appendChild(name);
+      host.appendChild(row);
+    }
+    updateFillPoolCount();
+  }
+
   function bindRosterButtons() {
     $('btnFillRandom').addEventListener('click', () => {
-      const all = allStrategies();
-      for (let i = 0; i < App.roster.length; i++) App.roster[i] = all[(Math.random() * all.length) | 0].id;
+      const pool = effectiveFillPool();
+      if (!pool.length) {
+        toast('随机填充组里没有策略：先展开“随机填充组”勾选几个', 'err');
+        return;
+      }
+      for (let i = 0; i < App.roster.length; i++) App.roster[i] = pool[(Math.random() * pool.length) | 0].id;
       saveRoster(); renderRoster();
+    });
+    $('btnFillPoolAll').addEventListener('click', () => {
+      App.settings.fillPool = allStrategies().map((s) => s.id);
+      saveSettings(); renderFillPool();
+    });
+    $('btnFillPoolNone').addEventListener('click', () => {
+      App.settings.fillPool = [];
+      saveSettings(); renderFillPool();
     });
     $('btnClearRoster').addEventListener('click', () => {
       for (let i = 0; i < App.roster.length; i++) App.roster[i] = 'random';
@@ -283,6 +345,7 @@ function onTick(me, world, api) {
       row.appendChild(idx); row.appendChild(sel); row.appendChild(dot);
       host.appendChild(row);
     });
+    renderFillPool();
   }
 
   // ============================================================ 大厅：策略库

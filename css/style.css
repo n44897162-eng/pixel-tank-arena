@@ -283,3 +283,12 @@ b { color: #fff; }
 /* 坦克数量档位 */
 .tank-presets { margin: 6px 0 2px; }
 .tank-presets button { padding: 3px 8px; font-size: 12px; }
+
+/* 随机填充组 */
+.fill-pool { margin-top: 8px; border: 1px solid rgba(120,150,200,0.25); border-radius: 8px; padding: 6px 8px; background: rgba(255,255,255,0.02); }
+.fill-pool > summary { cursor: pointer; font-size: 13px; color: var(--muted, #9fb0c8); user-select: none; }
+.fill-pool[open] > summary { margin-bottom: 6px; }
+.fill-pool-actions { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; flex-wrap: wrap; }
+.fill-pool-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; max-height: 168px; overflow: auto; padding-right: 4px; }
+.fill-pool-item { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.fill-pool-item input { accent-color: var(--accent, #ffcd75); }
