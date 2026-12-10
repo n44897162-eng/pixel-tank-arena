@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>像素坦克竞技场 · AI 策略对战</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<!-- ═══════════════════ 大厅 ═══════════════════ -->
+<div id="lobbyView">
+  <header class="topbar">
+    <div>
+      <div class="logo">▦ 像素坦克竞技场</div>
+      <div class="subtitle">AI 策略自动对战 · 1–40 辆坦克 · 随机迷宫 · 子弹反弹 · 随机道具 · 人机对战</div>
+    </div>
+    <div class="topbar-actions">
+      <button id="btnRules" class="btn ghost">📖 规则与 API</button>
+      <button id="btnDemo" class="btn primary">⚡ 快速演示</button>
+    </div>
+  </header>
+
+  <main class="lobby-grid">
+    <!-- 对战设置 -->
+    <section class="panel" id="settingsPanel">
+      <h2>对战设置</h2>
+      <div class="field">
+        <label>地图大小</label>
+        <div class="seg" id="segMap">
+          <button data-v="small">小 19×11</button>
+          <button data-v="medium">中 25×15</button>
+          <button data-v="large">大 31×19</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>对战模式</label>
+        <div class="seg" id="segMode">
+          <button data-v="arena">限时混战</button>
+          <button data-v="survival">淘汰赛</button>
+          <button data-v="human">🖱 人机对战</button>
+        </div>
+        <div class="hint mode-hint" id="modeHint"></div>
+      </div>
+      <div class="field" id="fieldArena">
+        <label>对局时长（秒）</label>
+        <input id="inpDuration" type="number" min="30" max="1800" step="30" value="180">
+      </div>
+      <div class="field hidden" id="fieldSurvival">
+        <div class="row2">
+          <div><label>回合数</label><input id="inpRounds" type="number" min="1" max="20" value="5"></div>
+          <div><label>回合时限（秒）</label><input id="inpRoundTime" type="number" min="15" max="600" step="15" value="60"></div>
+        </div>
+      </div>
+      <div class="field">
+        <div class="row2">
+          <label class="check"><input id="chkItems" type="checkbox" checked> 随机道具</label>
+          <label class="check"><input id="chkLava" type="checkbox" checked> 熔岩蔓延</label>
+        </div>
+      </div>
+      <div class="field">
+        <label>熔岩速度：<b id="lblLavaSpeed">1×</b> <span class="hint">越大收得越快</span></label>
+        <input id="inpLavaSpeed" type="range" min="0.5" max="3" step="0.25" value="1">
+      </div>
+      <div class="field">
+        <label>随机种子（留空 = 每次随机）</label>
+        <input id="inpSeed" type="text" placeholder="例如 42 / my-seed">
+      </div>
+      <div class="field">
+        <label>坦克数量：<b id="lblTankCount">6</b> / <span id="lblTankCap">40</span> <span class="hint">拖动滑块，上限可改</span></label>
+        <input id="inpTankCount" type="range" min="2" max="40" value="6">
+        <div class="field-inline">
+          <span class="hint">上限</span>
+          <input id="inpTankCap" type="number" min="2" max="40" step="1" value="40">
+        </div>
+      </div>
+      <button id="btnStart" class="btn primary big">▶ 开始对战</button>
+      <button id="btnNet" class="btn net-open">🌐 联机对战 <span id="netBadge" class="net-badge">未连接</span></button>
+    </section>
+
+    <!-- 参赛编队 -->
+    <section class="panel" id="rosterPanel">
+      <h2>参赛编队 <span id="rosterHint" class="hint">每格一辆，同一策略可以重复上场</span></h2>
+      <div id="rosterList" class="roster-list"></div>
+      <div class="panel-actions">
+        <button id="btnFillRandom" class="btn small">🎲 随机填充</button>
+        <button id="btnClearRoster" class="btn small ghost">清空</button>
+      </div>
+    </section>
+
+    <!-- 策略库 -->
+    <section class="panel" id="libraryPanel">
+      <h2>策略库 <span class="hint">策略 = 一段 JavaScript，局外编辑、保存、复用</span></h2>
+      <div class="panel-actions">
+        <button id="btnNew" class="btn small primary">＋ 新建</button>
+        <button id="btnImport" class="btn small">📥 导入</button>
+        <button id="btnExportAll" class="btn small ghost">📦 导出全部</button>
+        <input id="fileImport" type="file" accept=".js,.json,.txt" class="hidden">
+      </div>
+      <div id="libraryBody" class="library-body"></div>
+    </section>
+  </main>
+
+  <footer class="lobby-footer">
+    想让别的 AI 写策略？把 <b>RULES.md</b> 发给它即可 · 也可以用 <b>node tools/simulate.js</b> 无头批量评测 ·
+    本游戏纯本地运行，策略保存在浏览器 localStorage
+  </footer>
+</div>
+
+<!-- ═══════════════════ 对战 ═══════════════════ -->
+<div id="battleView" class="hidden">
+  <div class="battle-top">
+    <button id="btnBack" class="btn ghost small">← 大厅</button>
+    <div id="battleInfo" class="battle-info">—</div>
+    <div class="battle-controls">
+      <span id="humanHint" class="hint hidden">🖱 移动：朝光标 · 左键：开火 · 空格：标记我 · P：暂停</span>
+      <div class="seg tiny" id="segSpeed">
+        <button data-v="0.5">0.5×</button>
+        <button data-v="1" class="active">1×</button>
+        <button data-v="2">2×</button>
+        <button data-v="4">4×</button>
+      </div>
+      <button id="btnPause" class="btn small">⏸ 暂停</button>
+      <button id="btnGiveUp" class="btn small ghost">■ 结束并结算</button>
+    </div>
+  </div>
+  <div class="battle-main">
+    <div class="canvas-wrap"><canvas id="gameCanvas"></canvas></div>
+    <aside class="side">
+      <div class="panel"><h3>排行榜 <span class="hint">点击行可选中坦克</span></h3><div id="standingsBody" class="standings"></div></div>
+      <div class="panel"><h3>战报</h3><div id="feedBody" class="feed"></div></div>
+      <div class="panel">
+        <h3>策略监视器
+          <label class="check tiny"><input id="chkDebug" type="checkbox"> 调试图层</label>
+        </h3>
+        <div id="inspectorBody" class="inspector"></div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<!-- ═══════════════════ 策略编辑器 ═══════════════════ -->
+<div id="editorModal" class="modal hidden">
+  <div class="modal-box editor-box">
+    <div class="modal-head">
+      <h2 id="editorTitle">新建策略</h2>
+      <button class="btn ghost small" id="btnEditorClose">✕</button>
+    </div>
+    <div class="editor-meta">
+      <input id="editName" type="text" placeholder="策略名称（必填）" maxlength="24">
+      <input id="editAuthor" type="text" placeholder="作者" maxlength="24">
+      <input id="editDesc" type="text" placeholder="一句话描述" maxlength="60">
+    </div>
+    <textarea id="editCode" class="code-area" spellcheck="false"></textarea>
+    <div id="editorMsg" class="editor-msg hidden"></div>
+    <div class="editor-foot">
+      <button id="btnCheck" class="btn small">✓ 语法检查</button>
+      <span class="grow"></span>
+      <button id="btnEditorSave" class="btn primary">💾 保存</button>
+    </div>
+    <details class="cheatsheet">
+      <summary>API 速查（展开）</summary>
+      <div id="cheatsheetBody"></div>
+    </details>
+  </div>
+</div>
+
+<!-- ═══════════════════ 规则说明 ═══════════════════ -->
+<div id="rulesModal" class="modal hidden">
+  <div class="modal-box rules-box">
+    <div class="modal-head">
+      <h2>📖 规则与 API</h2>
+      <button class="btn ghost small" id="btnRulesClose">✕</button>
+    </div>
+    <div id="rulesBody" class="rules-body"></div>
+  </div>
+</div>
+
+<!-- ═══════════════════ 结算 ═══════════════════ -->
+<div id="resultModal" class="modal hidden">
+  <div class="modal-box result-box">
+    <div class="modal-head">
+      <h2 id="resultTitle">🏁 对局结束</h2>
+    </div>
+    <div id="resultBody" class="result-body"></div>
+    <div class="editor-foot">
+      <button id="btnResultLobby" class="btn ghost">← 返回大厅</button>
+      <span class="grow"></span>
+      <button id="btnResultAgain" class="btn primary">↻ 再来一局（新种子）</button>
+    </div>
+  </div>
+</div>
+
+<!-- 联机对战面板 -->
+<div id="netModal" class="modal hidden">
+  <div class="modal-box net-box">
+    <h2>🌐 联机对战 <span id="netStatus" class="net-status">未连接</span></h2>
+    <div class="net-row">
+      <label>服务器 <input id="netServer" class="net-input" spellcheck="false" placeholder="留空 = 本页地址"></label>
+      <label>昵称 <input id="netName" class="net-input small" maxlength="12" placeholder="玩家"></label>
+      <button id="netConnect" class="btn small">连接</button>
+    </div>
+
+    <div id="netLobby">
+      <div class="net-row">
+        <button id="netCreate" class="btn primary">＋ 创建房间</button>
+        <label>房间码 <input id="netCode" class="net-input code" maxlength="4" placeholder="ABCD"></label>
+        <button id="netJoin" class="btn">加入</button>
+        <button id="netRefresh" class="btn ghost small">刷新列表</button>
+      </div>
+      <div id="netRooms" class="net-rooms"><div class="net-empty">还没有公开房间。创建一个，或者输入房间码加入。</div></div>
+      <p class="net-tip">创建房间时使用大厅里的设置（模式 / 地图 / 数量 / 熔岩速度 / 回合）。空位由内置策略 AI 补齐；掉线的玩家会被 AI 接管。其他电脑打开 <b>http://本机IP:8931/</b> 即可加入。</p>
+    </div>
+
+    <div id="netRoom" class="hidden">
+      <div class="net-room-head">房间 <b id="netRoomCode">----</b>
+        <button id="netCopy" class="btn tiny ghost">复制房间码</button>
+        <span id="netRoomMeta" class="net-status"></span>
+      </div>
+      <div id="netPlayers" class="net-players"></div>
+      <div class="net-row">
+        <button id="netReady" class="btn accent">准备</button>
+        <button id="netStart" class="btn primary hidden">开始对局</button>
+        <button id="netLeave" class="btn ghost">离开房间</button>
+      </div>
+      <p id="netRoomTip" class="net-tip"></p>
+    </div>
+
+    <div class="net-row end"><button id="netClose" class="btn ghost small">关闭</button></div>
+  </div>
+</div>
+
+<script src="js/engine.js"></script>
+<script src="js/runtime.js"></script>
+<script src="js/sprites.js"></script>
+<script src="js/render.js"></script>
+<script src="js/brains.js"></script>
+<script>
+  // 内置策略收集器：strategies/*.js 在加载时调用 TankArena.builtin 注册自己
+  window.__builtinRaw = [];
+  window.TankArena = {
+    builtin: function (meta, fn) { window.__builtinRaw.push({ meta: meta || {}, fn: fn }); },
+    register: function (meta, fn) { window.__builtinRaw.push({ meta: meta || {}, fn: fn }); },
+  };
+</script>
+<script src="strategies/rookie.js"></script>
+<script src="strategies/random.js"></script>
+<script src="strategies/rusher.js"></script>
+<script src="strategies/sentry.js"></script>
+<script src="strategies/sniper.js"></script>
+<script src="strategies/hunter.js"></script>
+<script src="strategies/deepseek.js"></script>
+<script src="js/app.js"></script>
+<script src="js/net.js"></script>
+</body>
+</html>

@@ -1,0 +1,210 @@
+#!/usr/bin/env node
+/* ============================================================================
+ * test-net.js — 联机服务器自检（不需要浏览器）
+ *
+ * 起一个临时端口的 tools/server.js，用两个 Node WebSocket 客户端跑完整流程：
+ *   建房 → 加入 → 未准备时拒绝开局 → 准备后开局 → 快照同步 → 移动同步
+ *   → 掉线 AI 接管 → 静态文件越界防护
+ *
+ * 用法：node tools/test-net.js [端口]     默认随机端口
+ * ========================================================================== */
+'use strict';
+
+const { spawn } = require('child_process');
+const path = require('path');
+const http = require('http');
+
+const ROOT = path.join(__dirname, '..');
+const PORT = parseInt(process.argv[2], 10) || (18000 + Math.floor(Math.random() * 2000));
+const URL_HTTP = 'http://127.0.0.1:' + PORT;
+const URL_WS = 'ws://127.0.0.1:' + PORT + '/ws';
+
+let passed = 0, failed = 0;
+function ok(name, cond, extra) {
+  if (cond) { passed++; console.log('  ✓ ' + name); }
+  else { failed++; console.log('  ✗ ' + name + (extra ? '（' + extra + '）' : '')); }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------- 服务器
+function startServer() {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(__dirname, 'server.js'), String(PORT)], {
+      cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d.toString(); });
+    child.stderr.on('data', (d) => { out += d.toString(); });
+    child.on('exit', (code) => { reject(new Error('服务器退出，code=' + code + '\n' + out)); });
+    // 不依赖控制台文字（不同终端编码会把中文变成乱码），直接轮询 /api/status
+    const deadline = Date.now() + 5000;
+    (async function poll() {
+      while (Date.now() < deadline) {
+        try {
+          const res = await fetch(URL_HTTP + '/api/status');
+          if (res.ok) { resolve(child); return; }
+        } catch (e) { /* 还没起来 */ }
+        await sleep(100);
+      }
+      reject(new Error('服务器 5 秒内没有启动：\n' + out));
+    })();
+  });
+}
+
+// ---------------------------------------------------------------- 客户端
+class Client {
+  constructor(name) {
+    this.name = name;
+    this.msgs = [];
+    this.closed = false;
+  }
+  connect() {
+    return new Promise((resolve, reject) => {
+      this.ws = new WebSocket(URL_WS);
+      const timer = setTimeout(() => reject(new Error(this.name + ' 连接超时')), 4000);
+      this.ws.onopen = () => {
+        clearTimeout(timer);
+        this.send({ t: 'hello', name: this.name });
+        resolve();
+      };
+      this.ws.onerror = (e) => { clearTimeout(timer); reject(new Error(this.name + ' 连接失败')); };
+      this.ws.onmessage = (ev) => {
+        let m;
+        try { m = JSON.parse(ev.data); } catch (err) { return; }
+        this.msgs.push(m);
+        if (this.waiter && this.waiter.pred(m)) { const w = this.waiter; this.waiter = null; w.resolve(m); }
+      };
+      this.ws.onclose = () => { this.closed = true; };
+    });
+  }
+  send(obj) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj)); }
+  wait(pred, ms, label) {
+    const hit = this.msgs.find(pred);
+    if (hit) return Promise.resolve(hit);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.waiter = null;
+        reject(new Error(this.name + ' 等待超时：' + (label || '消息')));
+      }, ms || 3000);
+      this.waiter = { pred, resolve: (m) => { clearTimeout(timer); resolve(m); } };
+    });
+  }
+  last(pred) {
+    for (let i = this.msgs.length - 1; i >= 0; i--) if (pred(this.msgs[i])) return this.msgs[i];
+    return null;
+  }
+  close() { try { this.ws.close(); } catch (e) {} }
+}
+
+function getRaw(rawPath) {
+  return new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: PORT, path: rawPath }, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    }).on('error', reject);
+  });
+}
+
+// ---------------------------------------------------------------- 主流程
+(async () => {
+  console.log('联机服务器自检 · 端口 ' + PORT);
+  let server = null;
+  try {
+    server = await startServer();
+    console.log('  ✓ 服务器启动');
+
+    const A = new Client('测试A');
+    const B = new Client('测试B');
+    await A.connect();
+    await B.connect();
+    await A.wait((m) => m.t === 'welcome', 2000, 'welcome');
+    await B.wait((m) => m.t === 'welcome', 2000, 'welcome');
+    ok('两个客户端完成握手', true);
+
+    // 建房
+    A.send({
+      t: 'create', settings: {
+        mode: 'survival', mapSize: 'small', tankCount: 2, rounds: 1, roundTime: 15,
+        items: false, lava: false, lavaSpeed: 1, seed: 12345,
+      },
+    });
+    const roomA = await A.wait((m) => m.t === 'room', 2000, 'room');
+    const code = roomA.room.code;
+    ok('建房成功（4 位房间码）', /^[A-Z0-9]{4}$/.test(code), code);
+    ok('房主标记正确', roomA.room.youAreHost === true);
+
+    // 加入
+    B.send({ t: 'join', code });
+    await B.wait((m) => m.t === 'room', 2000, 'room');
+    const roomBoth = await A.wait((m) => m.t === 'room' && m.room.players.length === 2, 2000, '两人房间');
+    ok('玩家加入后房间人数为 2', roomBoth.room.players.length === 2);
+    ok('新玩家默认未准备', roomBoth.room.players.some((p) => p.id === B.msgs.find((m) => m.t === 'welcome').id && !p.ready));
+
+    // 未准备时拒绝开局
+    A.send({ t: 'start' });
+    const err = await A.wait((m) => m.t === 'err', 2000, 'err');
+    ok('有玩家未准备时拒绝开局', /准备/.test(err.msg), err.msg);
+
+    // 准备 → 开局
+    B.send({ t: 'ready', on: true });
+    await A.wait((m) => m.t === 'room' && m.room.players.every((p) => p.ready || p.id === roomA.room.hostId), 2000, '全员准备');
+    A.send({ t: 'start' });
+    const startA = await A.wait((m) => m.t === 'start', 3000, 'start');
+    const startB = await B.wait((m) => m.t === 'start', 3000, 'start');
+    ok('双方收到开局消息', startA.you.tankId === 1 && startB.you.tankId === 2);
+    ok('开局列出 2 辆坦克（全部真人）', startA.tanks.length === 2 && startA.tanks.every((t) => t.human));
+
+    const mapA = await A.wait((m) => m.t === 'map', 2000, 'map');
+    ok('收到地图（有墙体）', mapA.map.walls.length > 0 && mapA.map.width > 0);
+
+    const snap1 = await A.wait((m) => m.t === 'snap', 2000, 'snap');
+    ok('收到第一份快照（2 辆坦克）', snap1.tanks.length === 2);
+    ok('快照里的坦克都活着', snap1.tanks.every((r) => (r[5] & 1) === 1));
+
+    // 移动同步：把目标点放在车头左侧 90°，必定触发转向；位移只要求 > 5px（可能被墙挡住）
+    const spawnA = snap1.tanks.find((r) => r[0] === 1);
+    const left = spawnA[3] + Math.PI / 2;
+    const reach = (mapA.map.cellSize || 32) * 8;
+    const target = { x: spawnA[1] + Math.cos(left) * reach, y: spawnA[2] + Math.sin(left) * reach };
+    const mover = setInterval(() => A.send({ t: 'in', x: target.x, y: target.y, fire: false }), 33);
+    await sleep(1500);
+    clearInterval(mover);
+    const snapNow = A.last((m) => m.t === 'snap');
+    const tank1A = snapNow.tanks.find((r) => r[0] === 1);
+    const dist = Math.hypot(tank1A[1] - spawnA[1], tank1A[2] - spawnA[2]);
+    const dAng = Math.abs(Math.atan2(Math.sin(tank1A[3] - spawnA[3]), Math.cos(tank1A[3] - spawnA[3])));
+    ok('服务器按输入转动坦克（角度变化 > 0.5 rad）', dAng > 0.5, '转角 ' + dAng.toFixed(2) + ' rad');
+    ok('服务器按输入移动坦克（位移 > 5px）', dist > 5, '位移 ' + Math.round(dist) + 'px');
+    const snapB = B.last((m) => m.t === 'snap');
+    const tank1B = snapB.tanks.find((r) => r[0] === 1);
+    ok('两个客户端看到同一份世界（误差 ≤ 1px）',
+      Math.hypot(tank1A[1] - tank1B[1], tank1A[2] - tank1B[2]) <= 1,
+      JSON.stringify([tank1A[1], tank1A[2], tank1B[1], tank1B[2]]));
+
+    // 掉线 AI 接管
+    const beforeLeave = A.last((m) => m.t === 'snap');
+    const tank2Before = beforeLeave.tanks.find((r) => r[0] === 2);
+    B.close();
+    const leaveEv = await A.wait((m) => m.t === 'snap' && (m.ev || []).some((e) => e && e.type === 'netLeave'), 4000, 'netLeave');
+    const ev = leaveEv.ev.find((e) => e && e.type === 'netLeave');
+    ok('掉线后广播 netLeave（含接管者名字）', ev && ev.name === '测试B' && !!ev.bot, JSON.stringify(ev));
+    await sleep(1500);
+    const afterBot = A.last((m) => m.t === 'snap').tanks.find((r) => r[0] === 2);
+    const botMoved = Math.hypot(afterBot[1] - tank2Before[1], afterBot[2] - tank2Before[2]);
+    ok('AI 接管后坦克继续行动（位移 > 5px）', botMoved > 5, '位移 ' + Math.round(botMoved) + 'px');
+
+    // 静态文件越界防护
+    const bad = await getRaw('/..%2f..%2fpackage.json');
+    ok('静态文件路径穿越被拒绝', bad === 403 || bad === 404, 'HTTP ' + bad);
+
+    A.close();
+    console.log('\n联机自检：' + passed + ' 项通过，' + failed + ' 项失败');
+  } catch (e) {
+    failed++;
+    console.log('\n✗ 自检中断：' + (e && e.message ? e.message : e));
+  } finally {
+    if (server) server.kill();
+    await sleep(150);
+    process.exit(failed ? 1 : 0);
+  }
+})();

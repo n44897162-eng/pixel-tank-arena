@@ -1,0 +1,7 @@
+{
+  "port": 8931,
+  "host": "0.0.0.0",
+  "name": "像素坦克竞技场 · 联机服务器",
+  "maxRooms": 30,
+  "maxPlayersPerRoom": 8
+}
