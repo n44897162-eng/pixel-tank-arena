@@ -76,11 +76,15 @@
           <button data-n="30">30</button>
           <button data-n="40">40</button>
           <button data-n="60">60</button>
+          <button data-n="100">100</button>
+          <button data-n="200">200</button>
+          <button data-n="300">300</button>
         </div>
         <div class="field-inline">
-          <span class="hint">上限（2–60，可自定义）</span>
-          <input id="inpTankCap" type="number" min="2" max="60" step="1" value="40">
+          <span class="hint">上限（任意值，如 1000000）</span>
+          <input id="inpTankCap" type="number" min="2" max="1000000" step="1" value="40">
         </div>
+        <div class="hint" id="tankCapHint"></div>
       </div>
       <button id="btnStart" class="btn primary big">▶ 开始对战</button>
       <button id="btnNet" class="btn net-open">🌐 联机对战 <span id="netBadge" class="net-badge">未连接</span></button>

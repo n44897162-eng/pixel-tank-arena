@@ -75,8 +75,8 @@ function onTick(me, world, api) {
       LS.get('pta.settings.v1', {})
     );
     // 旧版本保存的设置可能越界（比如上限改小后坦克数还很大），启动时统一夹到合法范围
-    App.settings.tankCap = Math.max(2, Math.min(engine.MAX_TANKS, Math.round(+App.settings.tankCap || engine.MAX_TANKS)));
-    App.settings.tankCount = Math.max(2, Math.min(App.settings.tankCap, Math.round(+App.settings.tankCount || 6)));
+    App.settings.tankCap = Math.max(2, Math.min(1000000, Math.round(+App.settings.tankCap || engine.MAX_TANKS)));
+    App.settings.tankCount = Math.max(2, Math.min(Math.min(App.settings.tankCap, engine.MAX_TANKS), Math.round(+App.settings.tankCount || 6)));
     App.settings.lavaSpeed = Math.max(0.5, Math.min(3, +App.settings.lavaSpeed || 1));
     if (['arena', 'survival', 'human'].indexOf(App.settings.mode) < 0) App.settings.mode = 'arena';
     App.roster = LS.get('pta.roster.v1', null) || ['b:猎手', 'b:疯狗', 'b:狙击手', 'b:哨兵', 'b:新兵', 'random'];
@@ -146,11 +146,10 @@ function onTick(me, world, api) {
     $('inpTankCap').addEventListener('change', (e) => {
       const raw = String(e.target.value || '').trim();
       const n = Math.round(+raw);
-      if (raw === '' || !isFinite(n)) { renderSettings(); return; }   // 清空/乱填：恢复原值
-      const max = engine.MAX_TANKS;
-      App.settings.tankCap = setTankCount(n, max);                    // 上限本身 2～MAX_TANKS
-      if (n > max) toast(`坦克数量上限最多 ${max} 辆`);
-      if (App.settings.tankCount > App.settings.tankCap) App.settings.tankCount = App.settings.tankCap;
+      if (raw === '' || !isFinite(n) || n < 2) { renderSettings(); return; }   // 清空/乱填：恢复原值
+      App.settings.tankCap = Math.min(1000000, n);                    // 上限可以填任意值（1～1000000）
+      if (App.settings.tankCap > engine.MAX_TANKS) toast(`上限已设为 ${App.settings.tankCap}；单场实际最多模拟 ${engine.MAX_TANKS} 辆`);
+      App.settings.tankCount = setTankCount(App.settings.tankCount, App.settings.tankCap);
       syncRosterLength(); renderRoster(); renderSettings(); saveSettings(); saveRoster();
     });
     $('tankPresets').addEventListener('click', (e) => {
@@ -201,11 +200,14 @@ function onTick(me, world, api) {
         ? '人机对战：你开一辆坦克（鼠标指哪开哪、左键开炮），和 AI 同场竞技。规则同淘汰赛：阵亡不复活，每击毁一辆 +1 分，活到最后 +3 分。'
         : '淘汰赛：阵亡不复活，每击毁一辆 +1 分。只剩一人或时间到则换一张新迷宫进入下一回合。';
     $('inpSeed').value = s.seed;
-    $('inpTankCount').max = s.tankCap;
+    $('inpTankCount').max = Math.min(s.tankCap, engine.MAX_TANKS);
     $('inpTankCount').value = s.tankCount;
     $('inpTankCap').value = s.tankCap;
     $('lblTankCount').textContent = s.tankCount + (isHuman() ? '（含你，AI 占 ' + (s.tankCount - 1) + ' 辆）' : '');
     $('lblTankCap').textContent = s.tankCap;
+    if ($('tankCapHint')) $('tankCapHint').textContent = s.tankCap > engine.MAX_TANKS
+      ? `引擎单场最多模拟 ${engine.MAX_TANKS} 辆，超出的部分不会上场`
+      : '';
     for (const btn of $('tankPresets').children) btn.classList.toggle('active', +btn.dataset.n === s.tankCount);
     const sp = s.lavaSpeed || 1;
     $('inpLavaSpeed').value = sp;
@@ -720,6 +722,7 @@ function onTick(me, world, api) {
 
   // 真人动作：坦克朝光标方向转；离得远就向前开，贴得太近就停住；大角度偏差时先原地转向
   const HUMAN_DEADZONE = 12;   // 光标离坦克这么近（世界像素，约半格）就停住
+  const SWARM_TANKS = 80;    // 超过这个数量，AI 改用内置简易行为（不再跑策略代码），否则几百个沙箱会拖死浏览器
   function humanAction(state, t) {
     const p = App.pointer;
     const tr = renderer.transform;
@@ -750,6 +753,39 @@ function onTick(me, world, api) {
   function makeHumanBrain(name) {
     return {
       name, status: '就绪', error: '', errors: 0, timeouts: 0,
+      lastAction: null, lastDebug: [], lastLogs: [], dead: false,
+      readyPromise: Promise.resolve(),
+      think() { return null; },
+      newRound() {},
+      dispose() { this.dead = true; },
+    };
+  }
+
+  // 大场面简易 AI：追最近的敌人、对准就开火；不跑用户策略，开销极小
+  function swarmAction(state, t) {
+    let best = null, bd = Infinity;
+    for (const e of state.tanks) {
+      if (!e.alive || e.id === t.id) continue;
+      const dx = e.x - t.x, dy = e.y - t.y, d = dx * dx + dy * dy;
+      if (d < bd) { bd = d; best = e; }
+    }
+    if (!best) return { move: 0.5, turn: 0.7, fire: false };
+    const dx = best.x - t.x, dy = best.y - t.y;
+    const dist = Math.sqrt(bd);
+    let diff = Math.atan2(dy, dx) - t.angle;
+    diff = ((diff + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+    const ad = Math.abs(diff);
+    const turn = Math.max(-1, Math.min(1, diff / (engine.PHYS.turnSpeed * engine.DT)));
+    let move = ad > 1.2 ? 0.3 : dist > 90 ? 1 : 0.45;
+    if (t.blocked) move = -0.5;
+    const fire = ad < 0.16 && dist < 480;
+    return { move, turn, fire };
+  }
+
+  // 大场面用的占位大脑：不编译、不执行策略代码
+  function makeSimpleBrain(name) {
+    return {
+      name, status: '大场面简易 AI', error: '', errors: 0, timeouts: 0,
       lastAction: null, lastDebug: [], lastLogs: [], dead: false,
       readyPromise: Promise.resolve(),
       think() { return null; },
@@ -806,10 +842,12 @@ function onTick(me, world, api) {
       if (cfgs[i].human) continue;
       brainCfgs.push({ name: cfgs[i].name, code: cfgs[i].code, brainSeed: ((state.config.seed ^ ((i + 1) * 0x9e3779b9)) >>> 0) });
     }
-    const brains = TankBrains.createBrains(brainCfgs, {
+    const swarm = brainCfgs.length > SWARM_TANKS;   // 数量太多：改用简易 AI（不跑策略代码），否则一 tick 要算好几秒
+    const brains = swarm ? brainCfgs.map((c) => makeSimpleBrain(c.name)) : TankBrains.createBrains(brainCfgs, {
       matchSeed: state.config.seed, cols: state.config.cols, rows: state.config.rows, maze: state.config.maze, round: state.round,
-    });
+    }, { forceLocal: brainCfgs.length > 60 });
     if (human) brains.unshift(makeHumanBrain('你'));   // 与坦克下标对齐
+    if (swarm) toast(`超过 ${SWARM_TANKS} 辆：为保持流畅，AI 已切换为大场面简易行为（不执行策略代码）`);
 
     lastInfo = '';
     App.pointer.down = false;
@@ -817,7 +855,7 @@ function onTick(me, world, api) {
     App.battle = {
       state, brains, running: true, paused: false,
       speed: App.settings.speed || 1, selectedId: null, showDebug: $('chkDebug').checked,
-      feed: [], selDebug: [], selLogs: [],
+      feed: [], selDebug: [], selLogs: [], swarm,
       humanId: human ? state.tanks[0].id : 0,
       env: {},   // 每辆坦克被环境淘汰的次数：{ [坦克 id]: { lava, idle, sudden } }
     };
@@ -860,6 +898,16 @@ function onTick(me, world, api) {
 
   function gatherActions() {
     const b = App.battle, state = b.state;
+    if (b.swarm) {                                          // 大场面：不跑策略，直接给简易行为
+      return state.tanks.map((t, i) => {
+        if (!t.alive) return null;
+        const act = b.humanId && t.id === b.humanId ? humanAction(state, t) : swarmAction(state, t);
+        if (b.brains[i]) b.brains[i].lastAction = act;
+        return act;
+      });
+    }
+    const many = state.tanks.length > 60;                  // 大场面：大脑分帧思考，其余 tick 复用上次动作
+    const stride = 3;
     const jobs = state.tanks.map((t, i) => {
       if (b.humanId && t.id === b.humanId) {              // 真人：直接用鼠标输入，不经过沙箱
         const act = humanAction(state, t);
@@ -868,11 +916,16 @@ function onTick(me, world, api) {
       }
       const brain = b.brains[i];
       if (!t.alive || !brain || brain.dead) return Promise.resolve(null);
+      if (many && (state.tick + t.id) % stride !== 0 && brain.__cachedAct !== undefined) {
+        return Promise.resolve(brain.__cachedAct);
+      }
       const view = engine.getView(state, t.id);
       const wantDebug = b.showDebug && b.selectedId === t.id;
       return Promise.resolve(brain.think(view, wantDebug)).then((action) => {
         if (wantDebug) { b.selDebug = brain.lastDebug || []; b.selLogs = brain.lastLogs || []; }
-        return action ? { move: +action.move || 0, turn: +action.turn || 0, fire: !!action.fire } : null;
+        const act = action ? { move: +action.move || 0, turn: +action.turn || 0, fire: !!action.fire } : null;
+        if (many) brain.__cachedAct = act;
+        return act;
       });
     });
     return Promise.all(jobs);
@@ -1069,7 +1122,7 @@ function onTick(me, world, api) {
     const zoneText = !z ? '' : nextIn == null ? (z.level > 0 ? ' · 🌋 熔岩已收完' : '') : ` · 🌋 ${z.level}/${z.maxLevel} 圈，下一圈 ${Math.max(0, nextIn).toFixed(1)}s`;
     const suddenText = st.sudden && st.phase === 'playing' ? ` · ⚔ 决胜时刻，还剩 ${Math.max(0, Math.ceil(st.sudden.left))}s` : '';
     const clock = st.sudden ? `还剩 ${Math.max(0, Math.ceil(st.sudden.left))}s` : `剩余 ${Math.max(0, Math.ceil(cfg.roundTime - st.roundTime))}s`;
-    const modeName = b.net ? '🌐 联机对战' : b.humanId ? '🖱 人机对战' : (cfg.mode === 'arena' ? '限时混战' : cfg.mode === 'score' ? '♾ 无限积分' : '淘汰赛');
+    const modeName = (b.net ? '🌐 联机对战' : b.humanId ? '🖱 人机对战' : (cfg.mode === 'arena' ? '限时混战' : cfg.mode === 'score' ? '♾ 无限积分' : '淘汰赛')) + (b.swarm ? ' · 🐝 简易 AI' : '');
     const me = b.humanId ? st.byId[b.humanId] : null;
     const meDead = me && !me.alive ? ' · 你已淘汰，观战中' : '';
     const meIdle = me && me.alive && me.idle >= 4 ? ` · ⏱ 停留 ${me.idle.toFixed(1)}s，快移动！` : '';

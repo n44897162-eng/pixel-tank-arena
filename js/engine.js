@@ -20,7 +20,7 @@ function createTankEngine() {
   const WALL_T = 4;           // 墙体厚度
   const TICK_RATE = 30;       // 模拟频率
   const DT = 1 / TICK_RATE;
-  const MAX_TANKS = 60;      // 坦克数量上限（界面档位：1v1 / 10 / 20 / 30 / 40 / 60，也可自定义 2–60）
+  const MAX_TANKS = 300;     // 引擎实际模拟上限（界面里的“上限”可以填任意值，但超过它的部分不会上场）
   const ZONE_BURN = 1.5;       // 熔岩：站在里面每满这么久扣 1 点生命
   const ZONE_COOL = 0.5;       // 熔岩热量：离开熔岩后按这个比例慢慢冷却（在边缘反复进出照样会烧起来）
   // 决胜时刻（淘汰赛 + 熔岩蔓延）：最后一圈熔岩涌入的瞬间，迷宫内部隔墙全部消失，回合不再受时限约束，

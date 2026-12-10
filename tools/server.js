@@ -26,7 +26,7 @@ const { attachWebSocket } = require('./net/ws');
 const { loadBuiltins, createBot } = require('./net/bots');
 
 const ROOT = path.join(__dirname, '..');
-const VERSION = '1.4.1';
+const VERSION = '1.4.2';
 const TICK = 30;                                  // 服务器模拟频率（与游戏引擎一致）
 const SNAPSHOT_EVERY = 2;                         // 每 2 个 tick 发一次快照
 const SNAPSHOT_HZ = TICK / SNAPSHOT_EVERY;        // = 15Hz
@@ -243,6 +243,7 @@ function startMatch(room) {
   room.state = state;
   room.phase = 'playing';
   room.bots = {};
+  room.botLast = {};
   room.seats = [];
   room.env = {};
   room.pendingEvents = [];
@@ -253,6 +254,7 @@ function startMatch(room) {
   room.startedAt = Date.now();
   room.nextTick = Date.now();
   room.mapSig = '';
+  room.swarm = state.tanks.length > SWARM_TANKS;    // 太多坦克：不跑策略，用内置简易行为
   for (const t of state.tanks) room.env[t.id] = { lava: 0, idle: 0, sudden: 0 };
   // 真人座位（坦克 0 号位起）
   humans.forEach((c, i) => {
@@ -266,6 +268,10 @@ function startMatch(room) {
   botEntries.forEach((entry, k) => {
     const t = state.tanks[humans.length + k];
     if (!t) return;
+    if (room.swarm) {
+      room.seats.push({ clientId: 0, name: t.name, tankId: t.id, botName: '简易 AI' });
+      return;
+    }
     const bot = createBot(entry, state.map, (seed ^ ((humans.length + k + 1) * 0x9e3779b9)) >>> 0, { timeout: 120 });
     room.bots[t.id] = bot;
     bot.onStart();
@@ -293,6 +299,7 @@ function startMatch(room) {
 
 // ------------------------------------------------------------------ 模拟
 const HUMAN_DEADZONE = 12;
+const SWARM_TANKS = 80;      // 超过这个数量：不跑策略沙箱，改用内置简易 AI（与浏览器一致）
 
 function humanAction(state, tank, input) {
   if (!input || !isFinite(input.x) || !isFinite(input.y)) return { move: 0, turn: 0, fire: false };
@@ -314,18 +321,49 @@ function humanAction(state, tank, input) {
   return { move, turn, fire: !!input.fire };
 }
 
+// 大场面简易 AI：追最近的敌人、对准就开火
+function swarmAction(state, t) {
+  let best = null, bd = Infinity;
+  for (const e of state.tanks) {
+    if (!e.alive || e.id === t.id) continue;
+    const dx = e.x - t.x, dy = e.y - t.y, d = dx * dx + dy * dy;
+    if (d < bd) { bd = d; best = e; }
+  }
+  if (!best) return { move: 0.5, turn: 0.7, fire: false };
+  const dx = best.x - t.x, dy = best.y - t.y;
+  const dist = Math.sqrt(bd);
+  let diff = Math.atan2(dy, dx) - t.angle;
+  diff = ((diff + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+  const ad = Math.abs(diff);
+  const turn = clamp(diff / (engine.PHYS.turnSpeed * engine.DT), -1, 1);
+  let move = ad > 1.2 ? 0.3 : dist > 90 ? 1 : 0.45;
+  if (t.blocked) move = -0.5;
+  return { move, turn, fire: ad < 0.16 && dist < 480 };
+}
+
 function simulate(room) {
   const state = room.state;
   const actions = new Array(state.tanks.length);
+  const many = state.tanks.length > 60;               // 大场面：机器人分帧思考
+  const stride = 3;
   for (let i = 0; i < state.tanks.length; i++) {
     const t = state.tanks[i];
     const seat = room.seats.find((s) => s.tankId === t.id && s.clientId);
     if (seat) {
       const c = clients.get(seat.clientId);
       actions[i] = c && c.ws && !c.ws.closed ? humanAction(state, t, c.input) : null;
+    } else if (room.swarm) {
+      actions[i] = swarmAction(state, t);
     } else {
       const bot = room.bots[t.id];
-      actions[i] = bot ? bot.think(engine.getView(state, t.id)) : null;
+      if (!bot) { actions[i] = null; continue; }
+      if (many && (state.tick + t.id) % stride !== 0 && room.botLast[t.id] !== undefined) {
+        actions[i] = room.botLast[t.id];
+      } else {
+        const act = bot.think(engine.getView(state, t.id));
+        room.botLast[t.id] = act;
+        actions[i] = act;
+      }
     }
   }
   engine.step(state, actions);

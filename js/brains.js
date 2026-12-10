@@ -233,8 +233,9 @@
    * 为一场对局创建全部大脑。
    * cfgs: [{ name, code, brainSeed }]，顺序与 state.tanks 一致
    */
-  function createBrains(cfgs, matchInfo) {
-    const useWorker = typeof Worker !== 'undefined';
+  function createBrains(cfgs, matchInfo, opts) {
+    // 坦克很多时不再一人开一个 Worker（几百个线程反而会拖死浏览器），改为全部在主线程跑
+    const useWorker = typeof Worker !== 'undefined' && !(opts && opts.forceLocal);
     return cfgs.map((c, i) => {
       const full = Object.assign({}, c, matchInfo, { round: matchInfo.round || 1 });
       try {
