@@ -71,7 +71,7 @@ function onTick(me, world, api) {
     }
     App.customs = LS.get('pta.customs.v1', []);
     App.settings = Object.assign(
-      { mapSize: 'medium', mode: 'arena', duration: 180, rounds: 5, roundTime: 60, items: true, lava: true, lavaSpeed: 1, tankCount: 6, tankCap: 40, seed: '', speed: 1, fillPool: null },
+      { mapSize: 'medium', mode: 'arena', duration: 180, rounds: 5, roundTime: 60, items: true, lava: true, lavaSpeed: 1, tankCount: 6, tankCap: 40, showNames: true, seed: '', speed: 1, fillPool: null },
       LS.get('pta.settings.v1', {})
     );
     // 旧版本保存的设置可能越界（比如上限改小后坦克数还很大），启动时统一夹到合法范围
@@ -79,6 +79,7 @@ function onTick(me, world, api) {
     App.settings.tankCount = Math.max(2, Math.min(Math.min(App.settings.tankCap, engine.MAX_TANKS), Math.round(+App.settings.tankCount || 6)));
     App.settings.lavaSpeed = Math.max(0.5, Math.min(3, +App.settings.lavaSpeed || 1));
     if (['arena', 'survival', 'human'].indexOf(App.settings.mode) < 0) App.settings.mode = 'arena';
+    App.settings.showNames = App.settings.showNames !== false;
     // 随机填充组：null = 全部策略；数组 = 只从这些 id 里挑（空数组 = 一个都没选）
     if (Array.isArray(App.settings.fillPool)) {
       App.settings.fillPool = App.settings.fillPool.filter((x) => typeof x === 'string');
@@ -138,6 +139,7 @@ function onTick(me, world, api) {
     $('inpRoundTime').addEventListener('change', (e) => { App.settings.roundTime = Math.max(15, Math.min(600, +e.target.value || 60)); saveSettings(); });
     $('chkItems').addEventListener('change', (e) => { App.settings.items = e.target.checked; saveSettings(); });
     $('chkLava').addEventListener('change', (e) => { App.settings.lava = e.target.checked; saveSettings(); });
+    $('chkNames').addEventListener('change', (e) => { App.settings.showNames = e.target.checked; saveSettings(); });
     $('inpLavaSpeed').addEventListener('input', (e) => {
       App.settings.lavaSpeed = Math.max(0.5, Math.min(3, +e.target.value || 1));
       $('lblLavaSpeed').textContent = App.settings.lavaSpeed.toFixed(2).replace(/\.?0+$/, '') + '×';
@@ -200,6 +202,7 @@ function onTick(me, world, api) {
     $('inpRoundTime').value = s.roundTime;
     $('chkItems').checked = !!s.items;
     $('chkLava').checked = s.lava !== false;
+    $('chkNames').checked = s.showNames !== false;
     $('modeHint').textContent = s.mode === 'arena'
       ? '限时混战：得分 = 击杀 − 阵亡，时间到按得分排名。阵亡 3 秒后随机复活。'
       : s.mode === 'human'
@@ -1344,6 +1347,7 @@ function onTick(me, world, api) {
       renderer.draw(b.state, {
         selectedTankId: b.selectedId,
         debug: b.showDebug ? b.selDebug : null,
+        showNames: App.settings.showNames !== false,
       });
     }
   }

@@ -409,6 +409,11 @@ function createTankRenderer(opts) {
         g.closePath(); g.fill();
         drawLabel(x, y - 27 + bob, '你', '#8ef0ff');
       }
+      // 名字标签：进入对局前的开关控制；大场面（>60 辆）只显示选中/自己的，避免糊成一片
+      if (extras.showNames && tk.id !== selfId && extras.selectedTankId !== tk.id && state.tanks.length <= 60) {
+        const nm = tk.name.length > 12 ? tk.name.slice(0, 11) + '…' : tk.name;
+        drawLabel(x, y - 16, nm, tankColor(tk.color));
+      }
     }
 
     // “标记我的位置”脉冲：三圈向外扩散（空格触发，开局/每回合自动来一次）
