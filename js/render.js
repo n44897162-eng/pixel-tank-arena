@@ -568,16 +568,17 @@ function createTankRenderer(opts) {
   }
 
   function drawScreenLabel(lb) {
-    // 字号跟原来世界层一致（8px × 当前缩放），只是改到屏幕层按设备像素绘制，清晰但不放大
-    const fs = Math.max(8, Math.min(14, Math.round(8 * scale)));
+    // 字号随地图缩放走，但比世界层更克制（手机上 6–7px 屏幕像素，dpr 3 下依然清楚），避免遮住坦克
+    const fs = Math.max(6, Math.min(10, Math.round(7 * scale)));
     const sx = ox + (M + lb.x) * scale;
     const sy = oy + (M + lb.y) * scale;
     ctx.font = 'bold ' + fs + 'px "Microsoft YaHei", "PingFang SC", sans-serif';
     ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
-    const w = Math.ceil(ctx.measureText(lb.text).width) + 8;
-    const h = fs + 4;
-    ctx.fillStyle = 'rgba(8,10,20,0.78)';
-    ctx.fillRect(Math.round(sx - w / 2), Math.round(sy - h + 2), w, h);
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.max(2, Math.round(fs * 0.34));
+    // 透明底：只描一圈深色边，保证在浅色/深色地图上都看得清
+    ctx.strokeStyle = 'rgba(4,6,12,0.72)';
+    ctx.strokeText(lb.text, sx, sy);
     ctx.fillStyle = lb.color;
     ctx.fillText(lb.text, sx, sy);
   }
