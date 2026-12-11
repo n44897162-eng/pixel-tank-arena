@@ -87,18 +87,28 @@
   }
   var btnStart = $('btnStart');
   if (btnStart) btnStart.addEventListener('click', function () {
+    pendingLock = false;
     if (orientPref === 'portrait') stayPortrait = true;
     else lockLandscape();
   }, true);
 
-  // 所有“进入对局”的按钮都在点击手势里尝试横屏：单机开始、联机开始、再来一局
+  // 进入对局的其他入口（联机开始/再来一局、结算再来一局）：
+  // 点击时还在大厅/房间里，不立刻全屏；等真正进入对战视图后再尝试横屏。
+  var pendingLock = false;
   document.addEventListener('click', function (e) {
     var el = e.target && e.target.closest
       ? e.target.closest('#netStart, #btnResultAgain, #btnNetAgain, #btnAgain')
       : null;
     if (!el || orientPref === 'portrait') return;
     stayPortrait = false;
-    lockLandscape();
+    pendingLock = true;
+    // 单机“再来一局”在同一手势内就会切到对战视图，直接尝试；联机的等服务器开局消息
+    setTimeout(function () {
+      if (pendingLock && battleView && !battleView.classList.contains('hidden')) {
+        pendingLock = false;
+        lockLandscape();
+      }
+    }, 0);
   }, true);
 
   /* ---------- 对战页：抽屉面板 ---------- */
@@ -149,6 +159,11 @@
     // 只在对局期间保持横屏/全屏，回到大厅就恢复
     if (!on && wasInBattle) exitImmersive();
     wasInBattle = on;
+    // 联机开局：等真正进入对战视图后再尝试横屏（大厅/房间不强制）
+    if (on && pendingLock && humanBattle()) {
+      pendingLock = false;
+      lockLandscape();
+    }
     var portrait = window.innerHeight > window.innerWidth;
     var showRotate = on && portrait && humanBattle() && !stayPortrait && orientPref !== 'portrait';
     document.body.classList.toggle('show-rotate', showRotate);
