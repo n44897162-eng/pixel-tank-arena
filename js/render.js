@@ -566,9 +566,8 @@ function createTankRenderer(opts) {
   }
 
   function drawScreenLabel(lb) {
-    const fs = cssW <= 900
-      ? 12
-      : Math.max(8, Math.min(12, Math.round(cssW / 110)));
+    // 字号跟原来世界层一致（8px × 当前缩放），只是改到屏幕层按设备像素绘制，清晰但不放大
+    const fs = Math.max(8, Math.min(14, Math.round(8 * scale)));
     const sx = ox + (M + lb.x) * scale;
     const sy = oy + (M + lb.y) * scale;
     ctx.font = 'bold ' + fs + 'px "Microsoft YaHei", "PingFang SC", sans-serif';
