@@ -30,7 +30,7 @@ function createTankRenderer(opts) {
     const rect = canvas.getBoundingClientRect();
     cssW = Math.max(1, Math.round(rect.width));
     cssH = Math.max(1, Math.round(rect.height));
-    dpr = Math.min((window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ? 3 : 2, window.devicePixelRatio || 1);
+    dpr = Math.min((cssW <= 900 || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches)) ? 3 : 2, window.devicePixelRatio || 1);
     const w = Math.round(cssW * dpr), h = Math.round(cssH * dpr);
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     layout();
@@ -566,7 +566,7 @@ function createTankRenderer(opts) {
   }
 
   function drawScreenLabel(lb) {
-    const fs = (window.matchMedia && window.matchMedia('(pointer: coarse)').matches)
+    const fs = cssW <= 900
       ? 12
       : Math.max(8, Math.min(12, Math.round(cssW / 110)));
     const sx = ox + (M + lb.x) * scale;
