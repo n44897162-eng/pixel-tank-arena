@@ -422,3 +422,19 @@ body.is-mobile.force-rot #battleView {
 }
 body.is-mobile.force-rot .rotate-hint { display: none !important; }
 body.is-mobile.force-rot #battleView .side { max-height: 78vw; }
+
+/* 横竖屏状态小标签（只在对局页显示） */
+.orient-badge { display: none; }
+body.is-mobile .orient-badge {
+  display: inline-block !important;
+  font-size: 10px; padding: 2px 8px; border-radius: 999px;
+  background: rgba(255,255,255,0.08); color: var(--dim);
+  border: 1px solid rgba(255,255,255,0.12); white-space: nowrap;
+}
+body.is-mobile.force-rot .orient-badge {
+  background: rgba(255,205,117,0.18); color: var(--accent); border-color: rgba(255,205,117,0.4);
+}
+body.is-mobile.force-rot #battleView {
+  /* 浏览器地址栏可见时 100vh 会比可视高度大，dvh 跟随动态视口 */
+  width: 100dvh;
+}

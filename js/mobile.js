@@ -44,6 +44,17 @@
       try { legacy.call(screen, 'landscape'); } catch (e) {}
     }
   }
+  // 当前环境是否真的提供了方向锁定接口（微信/部分国产浏览器没有，等也白等）
+  function hasLockApi() {
+    var so = screen.orientation || screen.mozOrientation || screen.msOrientation;
+    return !!((so && so.lock) || screen.lockOrientation || screen.mozLockOrientation || screen.msLockOrientation);
+  }
+  // 有的浏览器要先进入全屏，方向锁才生效：全屏事件里再补一次
+  ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (ev) {
+    document.addEventListener(ev, function () {
+      if (document.fullscreenElement || document.webkitFullscreenElement) applyLock();
+    });
+  });
   function lockLandscape() {
     var el = document.documentElement;
     // 微信内置浏览器（X5）可能拦截全屏，先用微信 JS 桥请求横屏
@@ -197,8 +208,10 @@
       lockLandscape();
     }
     var portrait = window.innerHeight > window.innerWidth;
-    // 横屏锁定失败（浏览器不支持/被系统旋转锁拦住）时，1.1 秒后自动把画面转 90°，保证进入游戏就是横屏画布
-    if (on && humanBattle() && orientPref !== 'portrait' && portrait && Date.now() - battleStartAt > 1100) {
+    // 系统方向锁不可用的环境（realme 自带浏览器/微信等）不等待，进对战就直接转画面；
+    // 有接口的环境最多等 500ms，等系统真的转过去（转过去了 portrait 变 false，会自动取消画面旋转）。
+    var waitMs = hasLockApi() ? 500 : 0;
+    if (on && humanBattle() && orientPref !== 'portrait' && portrait && Date.now() - battleStartAt >= waitMs) {
       rotFallback = true;
     }
     var forceRot = on && humanBattle() && orientPref !== 'portrait' && portrait && rotFallback;
@@ -218,6 +231,18 @@
     }
     var showRotate = on && portrait && humanBattle() && !stayPortrait && orientPref !== 'portrait' && !forceRot;
     document.body.classList.toggle('show-rotate', showRotate);
+    // 顶栏小标签：告诉用户（和排查时的我们）当前是哪条路径
+    var badge = $('orientBadge');
+    if (badge) {
+      var btxt = '';
+      if (on && humanBattle()) {
+        if (orientPref === 'portrait') btxt = '竖屏';
+        else if (forceRot) btxt = '画面旋转';
+        else if (portrait) btxt = hasLockApi() ? '等待系统横屏' : '画面旋转';
+        else btxt = '系统横屏';
+      }
+      if (badge.textContent !== btxt) badge.textContent = btxt;
+    }
     if (touch) {
       var hide = !(on && humanBattle());
       touch.classList.toggle('hidden', hide);
