@@ -30,7 +30,7 @@ function createTankRenderer(opts) {
     const rect = canvas.getBoundingClientRect();
     cssW = Math.max(1, Math.round(rect.width));
     cssH = Math.max(1, Math.round(rect.height));
-    dpr = Math.min(2, window.devicePixelRatio || 1);
+    dpr = Math.min((window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ? 3 : 2, window.devicePixelRatio || 1);
     const w = Math.round(cssW * dpr), h = Math.round(cssH * dpr);
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     layout();
@@ -331,6 +331,7 @@ function createTankRenderer(opts) {
     }
 
     // 坦克
+    const labels = [];   // 名字标签放到屏幕层画（按设备像素渲染，手机上也清楚）
     for (const tk of state.tanks) {
       if (!tk.alive) continue;
       const x = Math.round(tk.x), y = Math.round(tk.y);
@@ -389,7 +390,7 @@ function createTankRenderer(opts) {
         g.strokeStyle = '#ffcd75'; g.lineWidth = 1; g.setLineDash([3, 2]);
         g.beginPath(); g.arc(x, y, 13, 0, Math.PI * 2); g.stroke();
         g.setLineDash([]);
-        drawLabel(x, y - 16, tk.name, '#ffcd75');
+        labels.push({ x, y: y - 16, text: tk.name, color: '#ffcd75' });
       }
       // 真人玩家的坦克：常亮呼吸圈 + 头顶箭头，几十辆坦克里一眼能找到
       if (selfId != null && tk.id === selfId) {
@@ -407,12 +408,12 @@ function createTankRenderer(opts) {
         g.lineTo(x - 5, y - 26 + bob);
         g.lineTo(x + 5, y - 26 + bob);
         g.closePath(); g.fill();
-        drawLabel(x, y - 27 + bob, '你', '#8ef0ff');
+        labels.push({ x, y: y - 27 + bob, text: '你', color: '#8ef0ff' });
       }
       // 名字标签：进入对局前的开关控制；大场面（>60 辆）只显示选中/自己的，避免糊成一片
       if (extras.showNames && tk.id !== selfId && extras.selectedTankId !== tk.id && state.tanks.length <= 60) {
         const nm = tk.name.length > 12 ? tk.name.slice(0, 11) + '…' : tk.name;
-        drawLabel(x, y - 16, nm, tankColor(tk.color));
+        labels.push({ x, y: y - 16, text: nm, color: tankColor(tk.color) });
       }
     }
 
@@ -485,6 +486,9 @@ function createTankRenderer(opts) {
     ctx.drawImage(buffer, ox + sx, oy + sy, buffer.width * scale, buffer.height * scale);
 
     if (selfId != null) drawMinimap(state);
+
+    // 名字标签画在显示层：字号按 CSS 像素计算，dpr 变换保证手机高 DPI 下依然清楚
+    for (const lb of labels) drawScreenLabel(lb);
   }
 
   // 小地图：只在人机对战（设置了 selfId）时显示，固定在画布右下角
@@ -561,14 +565,20 @@ function createTankRenderer(opts) {
     g.stroke();
   }
 
-  function drawLabel(x, y, text, color) {
-    g.font = 'bold 8px "Microsoft YaHei", "PingFang SC", monospace';
-    g.textAlign = 'center'; g.textBaseline = 'bottom';
-    const w = Math.ceil(g.measureText(text).width) + 4;
-    g.fillStyle = 'rgba(10,12,24,0.85)';
-    g.fillRect(Math.round(x - w / 2), Math.round(y - 10), w, 10);
-    g.fillStyle = color;
-    g.fillText(text, x, y);
+  function drawScreenLabel(lb) {
+    const fs = (window.matchMedia && window.matchMedia('(pointer: coarse)').matches)
+      ? 12
+      : Math.max(8, Math.min(12, Math.round(cssW / 110)));
+    const sx = ox + (M + lb.x) * scale;
+    const sy = oy + (M + lb.y) * scale;
+    ctx.font = 'bold ' + fs + 'px "Microsoft YaHei", "PingFang SC", sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+    const w = Math.ceil(ctx.measureText(lb.text).width) + 8;
+    const h = fs + 4;
+    ctx.fillStyle = 'rgba(8,10,20,0.78)';
+    ctx.fillRect(Math.round(sx - w / 2), Math.round(sy - h + 2), w, h);
+    ctx.fillStyle = lb.color;
+    ctx.fillText(lb.text, sx, sy);
   }
 
   function drawDebug(shapes) {
