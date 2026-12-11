@@ -438,3 +438,7 @@ body.is-mobile.force-rot #battleView {
   /* 浏览器地址栏可见时 100vh 会比可视高度大，dvh 跟随动态视口 */
   width: 100dvh;
 }
+
+/* 局内“名字”开关 */
+#btnNames.on { color: var(--accent); border-color: rgba(255,205,117,0.45); }
+body.is-mobile #btnNames { padding: 4px 7px; font-size: 11px; }

@@ -139,7 +139,7 @@ function onTick(me, world, api) {
     $('inpRoundTime').addEventListener('change', (e) => { App.settings.roundTime = Math.max(15, Math.min(600, +e.target.value || 60)); saveSettings(); });
     $('chkItems').addEventListener('change', (e) => { App.settings.items = e.target.checked; saveSettings(); });
     $('chkLava').addEventListener('change', (e) => { App.settings.lava = e.target.checked; saveSettings(); });
-    $('chkNames').addEventListener('change', (e) => { App.settings.showNames = e.target.checked; saveSettings(); });
+    $('chkNames').addEventListener('change', (e) => { App.settings.showNames = e.target.checked; saveSettings(); applyShowNamesUI(); });
     $('inpLavaSpeed').addEventListener('input', (e) => {
       App.settings.lavaSpeed = Math.max(0.5, Math.min(3, +e.target.value || 1));
       $('lblLavaSpeed').textContent = App.settings.lavaSpeed.toFixed(2).replace(/\.?0+$/, '') + '×';
@@ -191,6 +191,19 @@ function onTick(me, world, api) {
   // 编队占几个格子：人机对战里第一个位置固定是真人
   function slotsNeeded() { return Math.max(1, App.settings.tankCount - (isHuman() ? 1 : 0)); }
 
+  // 大厅复选框与局内按钮共用同一个开关
+  function applyShowNamesUI() {
+    const on = App.settings.showNames !== false;
+    const btn = $('btnNames');
+    if (btn) {
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-pressed', String(on));
+      btn.title = on ? '点击隐藏坦克名字' : '点击显示坦克名字';
+    }
+    const chk = $('chkNames');
+    if (chk) chk.checked = on;
+  }
+
   function renderSettings() {
     const s = App.settings;
     for (const btn of $('segMap').children) btn.classList.toggle('active', btn.dataset.v === s.mapSize);
@@ -203,6 +216,7 @@ function onTick(me, world, api) {
     $('chkItems').checked = !!s.items;
     $('chkLava').checked = s.lava !== false;
     $('chkNames').checked = s.showNames !== false;
+    applyShowNamesUI();
     $('modeHint').textContent = s.mode === 'arena'
       ? '限时混战：得分 = 击杀 − 阵亡，时间到按得分排名。阵亡 3 秒后随机复活。'
       : s.mode === 'human'
@@ -696,6 +710,11 @@ function onTick(me, world, api) {
       renderStandings();
     });
     $('btnPause').addEventListener('click', togglePause);
+    $('btnNames').addEventListener('click', () => {
+      App.settings.showNames = App.settings.showNames === false;
+      saveSettings();
+      applyShowNamesUI();
+    });
     $('btnGiveUp').addEventListener('click', () => {
       const b = App.battle;
       if (b && b.net) { window.TankNet.leaveBattle(); return; }   // 联机：离开房间（这辆坦克交给 AI）
