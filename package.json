@@ -1,6 +1,6 @@
 {
   "name": "pixel-tank-arena",
-  "version": "1.6.6",
+  "version": "1.6.7",
   "description": "像素坦克竞技场 —— 用 JavaScript 策略开坦克对战的小游戏，支持 AI 对战、人机对战与局域网联机",
   "private": false,
   "license": "MIT",

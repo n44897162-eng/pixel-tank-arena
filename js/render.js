@@ -27,9 +27,11 @@ function createTankRenderer(opts) {
   let cssW = 0, cssH = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
 
   function resize() {
+    // 用 clientWidth/clientHeight：它们在 CSS 旋转（手机强制横屏）时仍是布局尺寸，
+    // 而 getBoundingClientRect() 会返回旋转后的外接矩形（宽高互换）。
     const rect = canvas.getBoundingClientRect();
-    cssW = Math.max(1, Math.round(rect.width));
-    cssH = Math.max(1, Math.round(rect.height));
+    cssW = Math.max(1, Math.round(canvas.clientWidth || rect.width));
+    cssH = Math.max(1, Math.round(canvas.clientHeight || rect.height));
     dpr = Math.min((cssW <= 900 || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches)) ? 3 : 2, window.devicePixelRatio || 1);
     const w = Math.round(cssW * dpr), h = Math.round(cssH * dpr);
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }

@@ -411,3 +411,14 @@ body.is-mobile .panel.collapsed .library-body { display: none; }
 body.is-mobile { overscroll-behavior: none; -webkit-touch-callout: none; }
 body.is-mobile .rotate-card .btn { margin-top: 6px; }
 body.is-mobile .side { overflow-y: auto; }
+
+/* ---------- 强制横屏：把对战视图整体旋转 90°（不支持方向锁定的浏览器用） ---------- */
+body.is-mobile.force-rot { overflow: hidden; }
+body.is-mobile.force-rot #battleView {
+  position: fixed; top: 0; left: 0;
+  width: 100vh; height: 100vw;
+  transform-origin: top left;
+  transform: translateX(100vw) rotate(90deg);
+}
+body.is-mobile.force-rot .rotate-hint { display: none !important; }
+body.is-mobile.force-rot #battleView .side { max-height: 78vw; }

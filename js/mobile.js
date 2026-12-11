@@ -88,10 +88,13 @@
   function applyOrientation() {
     if (orientPref === 'portrait') {
       stayPortrait = true;
-      document.body.classList.remove('show-rotate');
+      rotFallback = false;
+      document.body.classList.remove('show-rotate', 'force-rot');
       unlockOrientation();
     } else {
       stayPortrait = false;
+      // 已经竖着拿手机时，立刻用画面旋转进入横屏，不再等系统
+      rotFallback = window.innerHeight > window.innerWidth;
       lockLandscape();
     }
     updateOrientBtn();
@@ -107,6 +110,7 @@
   function forceForNewBattle() {
     orientPref = 'auto';
     stayPortrait = false;
+    rotFallback = false;
     pendingLock = false;
     lockLandscape();
     updateOrientBtn();
@@ -170,6 +174,10 @@
   var lastBattle = null;
   var touchWasHidden = null;
   var wasInBattle = false;
+  var battleStartAt = 0;
+  var rotFallback = false;   // 系统不允许方向锁定时，用 CSS 把画面转 90°
+  var forceRotShown = false;
+  var prevForceRot = false;
   function inBattle() { return battleView && !battleView.classList.contains('hidden'); }
   function humanBattle() {
     var b = App.battle;
@@ -180,6 +188,8 @@
     document.body.classList.toggle('in-battle', on);
     // 只在对局期间保持横屏/全屏，回到大厅就恢复
     if (!on && wasInBattle) exitImmersive();
+    if (on && !wasInBattle) { battleStartAt = Date.now(); rotFallback = false; forceRotShown = false; }
+    if (!on) rotFallback = false;
     wasInBattle = on;
     // 联机开局：等真正进入对战视图后再尝试横屏（大厅/房间不强制）
     if (on && pendingLock && humanBattle()) {
@@ -187,7 +197,26 @@
       lockLandscape();
     }
     var portrait = window.innerHeight > window.innerWidth;
-    var showRotate = on && portrait && humanBattle() && !stayPortrait && orientPref !== 'portrait';
+    // 横屏锁定失败（浏览器不支持/被系统旋转锁拦住）时，1.1 秒后自动把画面转 90°，保证进入游戏就是横屏画布
+    if (on && humanBattle() && orientPref !== 'portrait' && portrait && Date.now() - battleStartAt > 1100) {
+      rotFallback = true;
+    }
+    var forceRot = on && humanBattle() && orientPref !== 'portrait' && portrait && rotFallback;
+    if (forceRot !== prevForceRot) {
+      document.body.classList.toggle('force-rot', forceRot);
+      prevForceRot = forceRot;
+      // 旋转后画布尺寸变了，重算一次
+      setTimeout(function () {
+        if (App.internal && App.internal.renderer) App.internal.renderer.resize();
+      }, 30);
+    }
+    if (forceRot && !forceRotShown) {
+      forceRotShown = true;
+      if (App.internal && App.internal.toast) {
+        App.internal.toast('📱 已强制横屏：请横着拿手机（点「↕ 竖屏」可切回）', 'ok');
+      }
+    }
+    var showRotate = on && portrait && humanBattle() && !stayPortrait && orientPref !== 'portrait' && !forceRot;
     document.body.classList.toggle('show-rotate', showRotate);
     if (touch) {
       var hide = !(on && humanBattle());
@@ -240,8 +269,11 @@
     var dx = e.clientX - cx, dy = e.clientY - cy;
     var mag = Math.hypot(dx, dy);
     if (mag > R) { dx = dx / mag * R; dy = dy / mag * R; mag = R; }
-    setKnob(dx, dy);
-    vec.x = dx / R; vec.y = dy / R; vec.mag = mag / R;
+    // force-rot 时容器转了 90°，把屏幕方向换算成容器内的方向
+    var ux = dx, uy = dy;
+    if (document.body.classList.contains('force-rot')) { ux = dy; uy = -dx; }
+    setKnob(ux, uy);
+    vec.x = ux / R; vec.y = uy / R; vec.mag = mag / R;
     applyAim();
   }
   function stickEnd(e) {
