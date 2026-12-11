@@ -30,18 +30,59 @@
     }
   }
 
-  /* ---------- 对战页：全屏 + 横屏 ---------- */
-  function tryImmersive() {
+  /* ---------- 对战页：全屏 + 横屏/竖屏偏好 ---------- */
+  var ORIENT_KEY = 'pta.orient';
+  var orientPref = 'auto';
+  try { orientPref = localStorage.getItem(ORIENT_KEY) || 'auto'; } catch (e) {}
+  if (orientPref !== 'landscape' && orientPref !== 'portrait') orientPref = 'auto';
+
+  function lockLandscape() {
     var el = document.documentElement;
     var p = el.requestFullscreen ? el.requestFullscreen() : Promise.reject();
-    Promise.resolve(p).then(function () {
+    return Promise.resolve(p).then(function () {
       if (screen.orientation && screen.orientation.lock) {
-        screen.orientation.lock('landscape').catch(function () {});
+        return screen.orientation.lock('landscape').catch(function () {});
       }
     }).catch(function () {});
   }
+  function unlockOrientation() {
+    if (screen.orientation && screen.orientation.unlock) {
+      try { screen.orientation.unlock(); } catch (e) {}
+    }
+  }
+  function savePref(v) {
+    orientPref = v;
+    try { localStorage.setItem(ORIENT_KEY, v); } catch (e) {}
+  }
+  var orientBtn = $('btnOrient');
+  function updateOrientBtn() {
+    if (!orientBtn) return;
+    orientBtn.textContent = orientPref === 'portrait' ? '↔ 横屏' : '↕ 竖屏';
+    orientBtn.title = orientPref === 'portrait' ? '切回横屏（需要手机支持自动旋转）' : '切到竖屏（不再强制横屏）';
+  }
+  function applyOrientation() {
+    if (orientPref === 'portrait') {
+      stayPortrait = true;
+      document.body.classList.remove('show-rotate');
+      unlockOrientation();
+    } else if (orientPref === 'landscape') {
+      stayPortrait = false;
+      lockLandscape();
+    }
+    updateOrientBtn();
+    syncLayout();
+  }
+  if (orientBtn) {
+    orientBtn.addEventListener('click', function () {
+      savePref(orientPref === 'portrait' ? 'landscape' : 'portrait');
+      applyOrientation();
+    });
+  }
   var btnStart = $('btnStart');
-  if (btnStart) btnStart.addEventListener('click', function () { tryImmersive(); }, true);
+  if (btnStart) btnStart.addEventListener('click', function () {
+    if (orientPref === 'portrait') stayPortrait = true;
+    else lockLandscape();
+  }, true);
 
   /* ---------- 对战页：抽屉面板 ---------- */
   var side = document.querySelector('#battleView .side');
@@ -77,6 +118,8 @@
   var touch = $('touchControls');
   var stayPortrait = false;
   var hintShown = false;
+  var lastBattle = null;
+  var touchWasHidden = null;
   function inBattle() { return battleView && !battleView.classList.contains('hidden'); }
   function humanBattle() {
     var b = App.battle;
@@ -86,22 +129,33 @@
     var on = inBattle();
     document.body.classList.toggle('in-battle', on);
     var portrait = window.innerHeight > window.innerWidth;
-    var showRotate = on && portrait && humanBattle() && !stayPortrait;
+    var showRotate = on && portrait && humanBattle() && !stayPortrait && orientPref !== 'portrait';
     document.body.classList.toggle('show-rotate', showRotate);
-    if (touch) touch.classList.toggle('hidden', !(on && humanBattle()));
+    if (touch) {
+      var hide = !(on && humanBattle());
+      touch.classList.toggle('hidden', hide);
+      // 对局结束或切走时，清掉摇杆与开火，避免残留的 down 状态
+      if (hide && touchWasHidden !== true) { setFire(false); stickEnd(); }
+      touchWasHidden = hide;
+    }
+    if (App.battle !== lastBattle) { lastBattle = App.battle || null; hintShown = false; }
     if (on && humanBattle() && !hintShown) {
       hintShown = true;
       if (App.internal && App.internal.toast) {
-        App.internal.toast('👈 左手摇杆移动 · 右手开火 · ☰ 看排行榜', 'ok');
+        App.internal.toast('👈 左手摇杆移动 · 右手开火 · 📍 找我 · ☰ 看面板', 'ok');
       }
     }
   }
   var stayBtn = $('btnStayPortrait');
   if (stayBtn) stayBtn.addEventListener('click', function () {
+    savePref('portrait');
     stayPortrait = true;
     document.body.classList.remove('show-rotate');
+    updateOrientBtn();
   });
-  window.addEventListener('orientationchange', function () { stayPortrait = false; });
+  window.addEventListener('orientationchange', function () {
+    if (orientPref === 'auto') stayPortrait = false;
+  });
   if (window.MutationObserver && battleView) {
     new MutationObserver(syncLayout).observe(battleView, { attributes: true, attributeFilter: ['class'] });
   }
@@ -204,4 +258,6 @@
     App.pointer.down = fire;
     App.pointer.throttle = throttle;
   }
+
+  updateOrientBtn();
 })();

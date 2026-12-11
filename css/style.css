@@ -393,7 +393,10 @@ body.is-mobile .side-tabs .side-close { margin-left: auto; padding: 4px 10px; }
   width: 46px; height: 46px; border-radius: 50%; pointer-events: auto; touch-action: none;
   background: rgba(20,24,40,0.8); color: var(--accent); border: 1px solid var(--line);
   font: inherit; font-size: 18px; user-select: none; -webkit-user-select: none;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; line-height: 1;
 }
+.touch-side .ico { font-size: 17px; line-height: 1; }
+.touch-side .cap { font-size: 10px; font-weight: 700; letter-spacing: 0; line-height: 1; }
 
 /* ---------- 竖屏提示 ---------- */
 .rotate-hint { position: fixed; inset: 0; z-index: 70; background: rgba(6,8,18,0.92); display: none; align-items: center; justify-content: center; }

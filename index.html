@@ -3,6 +3,12 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<!-- 国产浏览器（微信/QQ X5 内核）横屏与全屏声明，支持时优先横屏 -->
+<meta name="x5-orientation" content="landscape">
+<meta name="x5-fullscreen" content="true">
+<meta name="screen-orientation" content="landscape">
+<meta name="full-screen" content="yes">
+<meta name="browsermode" content="application">
 <title>像素坦克竞技场 · AI 策略对战</title>
 <link rel="stylesheet" href="css/style.css">
 </head>
@@ -145,6 +151,7 @@
       <button id="btnPause" class="btn small">⏸ 暂停</button>
       <button id="btnGiveUp" class="btn small ghost">■ 结束并结算</button>
       <button id="btnSideToggle" class="btn small ghost mobile-only" title="排行榜 / 战报 / 监视器">☰ 面板</button>
+      <button id="btnOrient" class="btn small ghost mobile-only" title="切换横屏 / 竖屏">↕ 竖屏</button>
     </div>
   </div>
   <div class="battle-main">
@@ -172,7 +179,7 @@
       <div class="stick-ring"></div>
       <div class="stick-knob" id="stickKnob"></div>
     </div>
-    <button id="touchPing" class="touch-side" title="标记我的位置">📍</button>
+    <button id="touchPing" class="touch-side" title="标记我的位置：让屏幕闪一下，方便找到自己"><span class="ico">📍</span><span class="cap">找我</span></button>
     <button id="touchFire" class="touch-fire">开火</button>
   </div>
   <div id="rotateHint" class="rotate-hint">
