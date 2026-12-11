@@ -407,3 +407,4 @@ body.is-mobile.in-battle.show-rotate .rotate-hint { display: flex; }
 body.is-mobile .panel.collapsed .library-body { display: none; }
 body.is-mobile { overscroll-behavior: none; -webkit-touch-callout: none; }
 body.is-mobile .rotate-card .btn { margin-top: 6px; }
+body.is-mobile .side { overflow-y: auto; }
