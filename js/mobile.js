@@ -30,36 +30,54 @@
     }
   }
 
-  /* ---------- 对战页：全屏 + 横屏/竖屏偏好 ---------- */
-  var ORIENT_KEY = 'pta.orient';
+  /* ---------- 对战页：全屏 + 强制横屏 ---------- */
+  // 方向偏好只在对局内有效：每次从大厅进入游戏都会重新尝试强制横屏。
   var orientPref = 'auto';
-  try { orientPref = localStorage.getItem(ORIENT_KEY) || 'auto'; } catch (e) {}
-  if (orientPref !== 'landscape' && orientPref !== 'portrait') orientPref = 'auto';
 
+  function applyLock() {
+    var so = screen.orientation || screen.mozOrientation || screen.msOrientation;
+    if (so && so.lock) {
+      try { so.lock('landscape').catch(function () {}); } catch (e) {}
+    }
+    var legacy = screen.lockOrientation || screen.mozLockOrientation || screen.msLockOrientation;
+    if (legacy) {
+      try { legacy.call(screen, 'landscape'); } catch (e) {}
+    }
+  }
   function lockLandscape() {
     var el = document.documentElement;
-    var p = el.requestFullscreen ? el.requestFullscreen() : Promise.reject();
-    return Promise.resolve(p).then(function () {
-      if (screen.orientation && screen.orientation.lock) {
-        return screen.orientation.lock('landscape').catch(function () {});
+    // 微信内置浏览器（X5）可能拦截全屏，先用微信 JS 桥请求横屏
+    try {
+      if (window.WeixinJSBridge && window.WeixinJSBridge.invoke) {
+        window.WeixinJSBridge.invoke('setScreenOrientation', { value: 'landscape' });
       }
-    }).catch(function () {});
+    } catch (e) {}
+    var req = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen || el.msRequestFullscreen;
+    var p = req ? req.call(el) : Promise.reject();
+    return Promise.resolve(p).then(function () {
+      applyLock();
+      // 有的浏览器全屏后要等一拍才允许锁方向；失败也不弹错
+      setTimeout(applyLock, 250);
+      setTimeout(applyLock, 900);
+    }).catch(function () {
+      applyLock(); // 少数浏览器不要求全屏也能锁
+    });
   }
   function unlockOrientation() {
-    if (screen.orientation && screen.orientation.unlock) {
-      try { screen.orientation.unlock(); } catch (e) {}
-    }
+    var so = screen.orientation;
+    if (so && so.unlock) { try { so.unlock(); } catch (e) {} }
+    var legacy = screen.unlockOrientation || screen.mozUnlockOrientation || screen.msUnlockOrientation;
+    if (legacy) { try { legacy.call(screen); } catch (e) {} }
   }
   function exitImmersive() {
     unlockOrientation();
-    if (document.fullscreenElement && document.exitFullscreen) {
-      var p = document.exitFullscreen();
-      if (p && p.catch) p.catch(function () {});
+    var exit = document.exitFullscreen || document.webkitExitFullscreen || document.mozCancelFullScreen || document.msExitFullscreen;
+    if ((document.fullscreenElement || document.webkitFullscreenElement) && exit) {
+      try {
+        var p = exit.call(document);
+        if (p && p.catch) p.catch(function () {});
+      } catch (e) {}
     }
-  }
-  function savePref(v) {
-    orientPref = v;
-    try { localStorage.setItem(ORIENT_KEY, v); } catch (e) {}
   }
   var orientBtn = $('btnOrient');
   function updateOrientBtn() {
@@ -72,7 +90,7 @@
       stayPortrait = true;
       document.body.classList.remove('show-rotate');
       unlockOrientation();
-    } else if (orientPref === 'landscape') {
+    } else {
       stayPortrait = false;
       lockLandscape();
     }
@@ -81,25 +99,29 @@
   }
   if (orientBtn) {
     orientBtn.addEventListener('click', function () {
-      savePref(orientPref === 'portrait' ? 'landscape' : 'portrait');
+      orientPref = orientPref === 'portrait' ? 'landscape' : 'portrait';
       applyOrientation();
     });
   }
-  var btnStart = $('btnStart');
-  if (btnStart) btnStart.addEventListener('click', function () {
+  var pendingLock = false;
+  function forceForNewBattle() {
+    orientPref = 'auto';
+    stayPortrait = false;
     pendingLock = false;
-    if (orientPref === 'portrait') stayPortrait = true;
-    else lockLandscape();
-  }, true);
+    lockLandscape();
+    updateOrientBtn();
+  }
+  var btnStart = $('btnStart');
+  if (btnStart) btnStart.addEventListener('click', forceForNewBattle, true);
 
   // 进入对局的其他入口（联机开始/再来一局、结算再来一局）：
   // 点击时还在大厅/房间里，不立刻全屏；等真正进入对战视图后再尝试横屏。
-  var pendingLock = false;
   document.addEventListener('click', function (e) {
     var el = e.target && e.target.closest
       ? e.target.closest('#netStart, #btnResultAgain, #btnNetAgain, #btnAgain')
       : null;
-    if (!el || orientPref === 'portrait') return;
+    if (!el) return;
+    orientPref = 'auto';
     stayPortrait = false;
     pendingLock = true;
     // 单机“再来一局”在同一手势内就会切到对战视图，直接尝试；联机的等服务器开局消息
@@ -184,7 +206,7 @@
   }
   var stayBtn = $('btnStayPortrait');
   if (stayBtn) stayBtn.addEventListener('click', function () {
-    savePref('portrait');
+    orientPref = 'portrait';
     stayPortrait = true;
     document.body.classList.remove('show-rotate');
     updateOrientBtn();
