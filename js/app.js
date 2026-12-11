@@ -805,8 +805,14 @@ function onTick(me, world, api) {
       turn = Math.max(-1, Math.min(1, diff / (engine.PHYS.turnSpeed * engine.DT)));
       if (dist > HUMAN_DEADZONE) {
         const ad = Math.abs(diff);
+        const thr = (typeof p.throttle === 'number' && isFinite(p.throttle)) ? Math.max(0, Math.min(1, p.throttle)) : null;
         // 平滑油门：方向越准开得越快；目标在正后方且很近时先倒车拉开空间
-        if (ad > 2.6 && dist < 46) move = -0.6;
+        if (thr !== null) {
+          // 手机摇杆：推得越轻开得越慢，朝向没对准时先慢慢转
+          if (thr <= 0.02) move = 0;
+          else if (ad > 2.6 && dist < 46) move = -0.5 * thr;
+          else move = thr * (ad > 1.4 ? 0.35 : Math.max(0.45, 0.45 + 0.55 * Math.cos(ad)));
+        } else if (ad > 2.6 && dist < 46) move = -0.6;
         else if (ad > 1.4) move = 0.35;
         else move = Math.max(0.45, Math.min(1, 0.45 + 0.55 * Math.cos(ad)));
       }

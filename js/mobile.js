@@ -1,0 +1,207 @@
+/* 手机端浏览器适配：触屏摇杆 + 开火键 + 抽屉面板 + 横屏提示。
+   桌面端不受影响（只有 is-mobile 时才启用）。 */
+(function () {
+  'use strict';
+  var App = window.__PTA;
+  if (!App) return;
+  var $ = function (id) { return document.getElementById(id); };
+  var forced = new URLSearchParams(location.search).has('mobile');
+  var coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+  var uaMobile = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|OpenHarmony/i.test(navigator.userAgent);
+  var isMobile = forced || uaMobile || (coarse && window.innerWidth <= 900);
+  if (!isMobile) return;
+
+  document.body.classList.add('is-mobile');
+
+  /* ---------- 大厅：策略库可折叠 ---------- */
+  var libPanel = $('libraryPanel');
+  if (libPanel) {
+    var libHead = libPanel.querySelector('h2');
+    if (libHead && !$('btnCollapseLib')) {
+      var btn = document.createElement('button');
+      btn.id = 'btnCollapseLib';
+      btn.className = 'btn tiny ghost collapse-btn';
+      btn.textContent = '收起';
+      btn.addEventListener('click', function () {
+        var collapsed = libPanel.classList.toggle('collapsed');
+        btn.textContent = collapsed ? '展开' : '收起';
+      });
+      libHead.appendChild(btn);
+    }
+  }
+
+  /* ---------- 对战页：全屏 + 横屏 ---------- */
+  function tryImmersive() {
+    var el = document.documentElement;
+    var p = el.requestFullscreen ? el.requestFullscreen() : Promise.reject();
+    Promise.resolve(p).then(function () {
+      if (screen.orientation && screen.orientation.lock) {
+        screen.orientation.lock('landscape').catch(function () {});
+      }
+    }).catch(function () {});
+  }
+  var btnStart = $('btnStart');
+  if (btnStart) btnStart.addEventListener('click', function () { tryImmersive(); }, true);
+
+  /* ---------- 对战页：抽屉面板 ---------- */
+  var side = document.querySelector('#battleView .side');
+  var sideTabs = $('sideTabs');
+  function openSide(tab) {
+    if (!side) return;
+    side.classList.add('open');
+    side.dataset.tab = tab;
+    if (sideTabs) {
+      Array.prototype.forEach.call(sideTabs.querySelectorAll('button[data-tab]'), function (b) {
+        b.classList.toggle('active', b.dataset.tab === tab);
+      });
+    }
+  }
+  function closeSide() { if (side) side.classList.remove('open'); }
+  if (sideTabs) {
+    sideTabs.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('button') : null;
+      if (!b) return;
+      if (b.dataset.tab) openSide(b.dataset.tab);
+      else if (b.classList.contains('side-close')) closeSide();
+    });
+  }
+  var btnSideToggle = $('btnSideToggle');
+  if (btnSideToggle) {
+    btnSideToggle.addEventListener('click', function () {
+      if (side && side.classList.contains('open')) closeSide(); else openSide('standings');
+    });
+  }
+
+  /* ---------- 对战状态观察 ---------- */
+  var battleView = $('battleView');
+  var touch = $('touchControls');
+  var stayPortrait = false;
+  var hintShown = false;
+  function inBattle() { return battleView && !battleView.classList.contains('hidden'); }
+  function humanBattle() {
+    var b = App.battle;
+    return !!(b && b.humanId && !b.state.result);
+  }
+  function syncLayout() {
+    var on = inBattle();
+    document.body.classList.toggle('in-battle', on);
+    var portrait = window.innerHeight > window.innerWidth;
+    var showRotate = on && portrait && humanBattle() && !stayPortrait;
+    document.body.classList.toggle('show-rotate', showRotate);
+    if (touch) touch.classList.toggle('hidden', !(on && humanBattle()));
+    if (on && humanBattle() && !hintShown) {
+      hintShown = true;
+      if (App.internal && App.internal.toast) {
+        App.internal.toast('👈 左手摇杆移动 · 右手开火 · ☰ 看排行榜', 'ok');
+      }
+    }
+  }
+  var stayBtn = $('btnStayPortrait');
+  if (stayBtn) stayBtn.addEventListener('click', function () {
+    stayPortrait = true;
+    document.body.classList.remove('show-rotate');
+  });
+  window.addEventListener('orientationchange', function () { stayPortrait = false; });
+  if (window.MutationObserver && battleView) {
+    new MutationObserver(syncLayout).observe(battleView, { attributes: true, attributeFilter: ['class'] });
+  }
+  window.addEventListener('resize', syncLayout);
+  window.addEventListener('orientationchange', syncLayout);
+  setInterval(syncLayout, 700);
+
+  /* ---------- 摇杆 ---------- */
+  var stick = $('touchStick');
+  var knob = $('stickKnob');
+  var stickActive = false, stickId = null;
+  var vec = { x: 0, y: 0, mag: 0 };
+  var fire = false;
+  var R = 50;
+
+  function setKnob(dx, dy) {
+    if (!knob) return;
+    knob.style.transform = 'translate(' + dx.toFixed(1) + 'px,' + dy.toFixed(1) + 'px)';
+  }
+  function stickMove(e) {
+    if (!stickActive || e.pointerId !== stickId) return;
+    var r = stick.getBoundingClientRect();
+    var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    var dx = e.clientX - cx, dy = e.clientY - cy;
+    var mag = Math.hypot(dx, dy);
+    if (mag > R) { dx = dx / mag * R; dy = dy / mag * R; mag = R; }
+    setKnob(dx, dy);
+    vec.x = dx / R; vec.y = dy / R; vec.mag = mag / R;
+    applyAim();
+  }
+  function stickEnd(e) {
+    if (e && e.pointerId !== undefined && e.pointerId !== stickId) return;
+    stickActive = false; stickId = null;
+    vec.x = 0; vec.y = 0; vec.mag = 0;
+    setKnob(0, 0);
+    applyAim();
+  }
+  if (stick) {
+    stick.addEventListener('pointerdown', function (e) {
+      e.preventDefault();
+      stickActive = true; stickId = e.pointerId;
+      if (stick.setPointerCapture) { try { stick.setPointerCapture(e.pointerId); } catch (err) {} }
+      stickMove(e);
+    });
+    stick.addEventListener('pointermove', stickMove);
+    stick.addEventListener('pointerup', stickEnd);
+    stick.addEventListener('pointercancel', stickEnd);
+    stick.addEventListener('lostpointercapture', stickEnd);
+  }
+
+  /* ---------- 开火键 ---------- */
+  var fireBtn = $('touchFire');
+  function setFire(v) {
+    fire = v;
+    if (fireBtn) fireBtn.classList.toggle('down', v);
+    applyAim();
+  }
+  if (fireBtn) {
+    fireBtn.addEventListener('pointerdown', function (e) { e.preventDefault(); setFire(true); });
+    fireBtn.addEventListener('pointerup', function (e) { e.preventDefault(); setFire(false); });
+    fireBtn.addEventListener('pointercancel', function () { setFire(false); });
+    fireBtn.addEventListener('pointerleave', function () { setFire(false); });
+  }
+
+  /* ---------- 📍 标记 ---------- */
+  var pingBtn = $('touchPing');
+  if (pingBtn) pingBtn.addEventListener('click', function () {
+    if (App.internal && App.internal.renderer) App.internal.renderer.pingSelf();
+  });
+
+  /* ---------- 把摇杆方向换算成瞄准点 ---------- */
+  function selfTank() {
+    var b = App.battle;
+    if (!b || !b.humanId) return null;
+    var st = b.state;
+    return (st.byId && st.byId[b.humanId]) || st.tanks[0];
+  }
+  function applyAim() {
+    var b = App.battle;
+    if (!b || !b.humanId) return;
+    var t = selfTank();
+    if (!t) return;
+    var moving = vec.mag > 0.08;
+    var ang = moving ? Math.atan2(vec.y, vec.x) : t.angle;
+    var dist = moving ? 260 : 8; // 不动时把目标点放在车头前方，保持朝向
+    var wx = t.x + Math.cos(ang) * dist;
+    var wy = t.y + Math.sin(ang) * dist;
+    var throttle = moving ? Math.min(1, Math.max(0.08, vec.mag)) : 0;
+    if (b.net && window.TankNet) {
+      window.TankNet.setWorldAim(wx, wy, fire, throttle);
+      return;
+    }
+    // 单机：把世界坐标反算成 client 坐标，沿用鼠标那套 humanAction
+    var tr = App.internal && App.internal.renderer && App.internal.renderer.transform;
+    var rect = $('gameCanvas').getBoundingClientRect();
+    if (!tr || !tr.scale) return;
+    App.pointer.cx = rect.left + tr.ox + (wx + tr.margin) * tr.scale;
+    App.pointer.cy = rect.top + tr.oy + (wy + tr.margin) * tr.scale;
+    App.pointer.inside = true;
+    App.pointer.down = fire;
+    App.pointer.throttle = throttle;
+  }
+})();

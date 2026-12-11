@@ -40,7 +40,7 @@
   const chatLines = [];
   let roomListTimer = 0;
   let inputTimer = 0;
-  let aim = { x: NaN, y: NaN, fire: false };
+  let aim = { x: NaN, y: NaN, fire: false, throttle: null };
 
   // 邀请链接：?room=ABCD（或 ?join=ABCD）打开即自动连接并加入房间
   const INVITE_CODE = (function () {
@@ -435,7 +435,7 @@
       }, PING_EVERY_MS);
     }
     bindBattleInput(b);
-    aim = { x: NaN, y: NaN, fire: false };
+    aim = { x: NaN, y: NaN, fire: false, throttle: null };
     closeModal();
   }
 
@@ -675,7 +675,16 @@
 
   function sendInput() {
     if (!battle || !connected) return;
-    send({ t: 'in', x: aim.x, y: aim.y, fire: aim.fire });
+    const msg = { t: 'in', x: aim.x, y: aim.y, fire: aim.fire };
+    if (typeof aim.throttle === 'number' && isFinite(aim.throttle)) msg.throttle = aim.throttle;
+    send(msg);
+  }
+
+  // 手机摇杆用：直接给世界坐标 + 油门（throttle 0..1），不走鼠标那套
+  function setWorldAim(x, y, fire, throttle) {
+    aim.x = x; aim.y = y; aim.fire = !!fire;
+    aim.throttle = (typeof throttle === 'number' && isFinite(throttle)) ? throttle : null;
+    sendInput();
   }
 
   // ============================================================ 房间动作
@@ -800,6 +809,7 @@
     leaveBattle,
     backToRoom,
     again,
+    setWorldAim,
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

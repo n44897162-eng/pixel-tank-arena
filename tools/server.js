@@ -26,7 +26,7 @@ const { attachWebSocket } = require('./net/ws');
 const { loadBuiltins, createBot } = require('./net/bots');
 
 const ROOT = path.join(__dirname, '..');
-const VERSION = '1.5.1';
+const VERSION = '1.6.0';
 const TICK = 30;                                  // 服务器模拟频率（与游戏引擎一致）
 const SNAPSHOT_EVERY = 2;                         // 每 2 个 tick 发一次快照
 const SNAPSHOT_HZ = TICK / SNAPSHOT_EVERY;        // = 15Hz
@@ -314,8 +314,14 @@ function humanAction(state, tank, input) {
     turn = clamp(diff / (engine.PHYS.turnSpeed * engine.DT), -1, 1);
     if (dist > HUMAN_DEADZONE) {
       const ad = Math.abs(diff);
+      const thr = Number.isFinite(input.throttle) ? clamp(input.throttle, 0, 1) : null;
       // 平滑油门：方向越准开得越快；目标在正后方且很近时先倒车拉开空间
-      if (ad > 2.6 && dist < 46) move = -0.6;
+      if (thr !== null) {
+        // 手机摇杆：推得越轻开得越慢，朝向没对准时先慢慢转
+        if (thr <= 0.02) move = 0;
+        else if (ad > 2.6 && dist < 46) move = -0.5 * thr;
+        else move = thr * (ad > 1.4 ? 0.35 : Math.max(0.45, 0.45 + 0.55 * Math.cos(ad)));
+      } else if (ad > 2.6 && dist < 46) move = -0.6;
       else if (ad > 1.4) move = 0.35;
       else move = clamp(0.45 + 0.55 * Math.cos(ad), 0.45, 1);
     }
