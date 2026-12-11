@@ -50,6 +50,13 @@
       try { screen.orientation.unlock(); } catch (e) {}
     }
   }
+  function exitImmersive() {
+    unlockOrientation();
+    if (document.fullscreenElement && document.exitFullscreen) {
+      var p = document.exitFullscreen();
+      if (p && p.catch) p.catch(function () {});
+    }
+  }
   function savePref(v) {
     orientPref = v;
     try { localStorage.setItem(ORIENT_KEY, v); } catch (e) {}
@@ -82,6 +89,16 @@
   if (btnStart) btnStart.addEventListener('click', function () {
     if (orientPref === 'portrait') stayPortrait = true;
     else lockLandscape();
+  }, true);
+
+  // 所有“进入对局”的按钮都在点击手势里尝试横屏：单机开始、联机开始、再来一局
+  document.addEventListener('click', function (e) {
+    var el = e.target && e.target.closest
+      ? e.target.closest('#netStart, #btnResultAgain, #btnNetAgain, #btnAgain')
+      : null;
+    if (!el || orientPref === 'portrait') return;
+    stayPortrait = false;
+    lockLandscape();
   }, true);
 
   /* ---------- 对战页：抽屉面板 ---------- */
@@ -120,6 +137,7 @@
   var hintShown = false;
   var lastBattle = null;
   var touchWasHidden = null;
+  var wasInBattle = false;
   function inBattle() { return battleView && !battleView.classList.contains('hidden'); }
   function humanBattle() {
     var b = App.battle;
@@ -128,6 +146,9 @@
   function syncLayout() {
     var on = inBattle();
     document.body.classList.toggle('in-battle', on);
+    // 只在对局期间保持横屏/全屏，回到大厅就恢复
+    if (!on && wasInBattle) exitImmersive();
+    wasInBattle = on;
     var portrait = window.innerHeight > window.innerWidth;
     var showRotate = on && portrait && humanBattle() && !stayPortrait && orientPref !== 'portrait';
     document.body.classList.toggle('show-rotate', showRotate);
