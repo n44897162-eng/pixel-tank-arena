@@ -45,14 +45,12 @@ function createTankEngine() {
     selfHitGrace: 0.25,   // 自己的子弹在这段时间内不会打到自己
     spawnProtect: 1.5,    // 出生保护（开火会立即解除）
     respawnDelay: 3.0,    // 限时混战模式的复活等待
-    // 罚站规则：按“实际行驶距离”计步，累计开够 idleRadius 像素才算“动过”。
-    // 原地打转、顶墙推不动都不算；绕小圈、来回小幅移动算（累计里程会增长）。
-    // 原地不动满 idleBurn 秒开始掉血，之后每 idlePeriod 秒扣 1 点生命；idleWarn 秒起界面给出警告。
+    // 罚站规则：离开锚点半径 idleRadius 像素才算“动过”。原地不动满 idleBurn 秒开始掉血，
+    // 之后每 idlePeriod 秒扣 1 点生命；idleWarn 秒起界面给出警告。
     idleRadius: 24,
     idleWarn: 5,
     idleBurn: 8,
     idlePeriod: 2,
-    idleBlockGrace: 2.5,   // 顶着墙/被卡住时，这段秒数内不累计罚站（给脱困时间）
   };
 
   const MAP_SIZES = {
@@ -511,7 +509,6 @@ function createTankEngine() {
       kills: 0, deaths: 0, selfKills: 0, damageDealt: 0, items: 0, shots: 0, hits: 0, wins: 0,
       disabled: false, disabledReason: '',
       idle: 0, idleBurn: 0, ax: 0, ay: 0, hasAnchor: false, idleWarned: false,   // 罚站计时
-      travel: 0, pushTime: 0, step: 0,   // 罚站：累计里程 / 顶墙时间 / 本 tick 位移
     };
   }
 
@@ -519,7 +516,6 @@ function createTankEngine() {
     t.hp = PHYS.maxHp; t.alive = true; t.move = t.turn = 0; t.fire = false; t.vx = t.vy = 0;
     t.cooldown = 0; t.effects = {}; t.protect = PHYS.spawnProtect; t.respawn = 0; t.flash = 0; t.blocked = false; t.burn = 0;
     t.idle = 0; t.idleBurn = 0; t.hasAnchor = false; t.idleWarned = false;
-    t.travel = 0; t.pushTime = 0; t.step = 0;
   }
 
   // ---------------------------------------------------------------- 熔岩圈（可以在设置里关闭）
@@ -582,32 +578,24 @@ function createTankEngine() {
     }
   }
 
-  // 罚站规则：按“实际行驶里程”计步，累计开够 PHYS.idleRadius 像素才算“动过”。
-  // 绕小圈、来回小幅移动都会累计里程（算动过）；原地打转、顶墙推不动不算。
+  // 罚站规则：坦克必须离开锚点半径 PHYS.idleRadius 才算“动过”（原地打转、来回抖动都算没动）。
   // 原地不动满 PHYS.idleBurn 秒开始掉血，之后每 PHYS.idlePeriod 秒扣 1 点；
-  // 顶着墙/被卡住的 PHYS.idleBlockGrace 秒内冻结计时（不清零，避免靠反复顶墙重置）。
   // 被罚站烧毁不算自灭，也没有人拿到击杀。复活点重置后重新计时。
   function updateIdle(state) {
     if (state.phase !== 'playing') return;
+    const r2 = PHYS.idleRadius * PHYS.idleRadius;
     // 熔岩把能活动的范围压得很小（不足地图 40%）时，坦克想动也动不开，罚站规则暂停
     const z = state.zone, map = state.map;
     const cramped = !!z && z.level > 0 && (map.cols - 2 * z.level) * (map.rows - 2 * z.level) < 0.4 * map.cols * map.rows;
     for (const t of state.tanks) {
       if (!t.alive) continue;
       if (!t.hasAnchor) { t.hasAnchor = true; t.ax = t.x; t.ay = t.y; }
-      if (cramped) { t.idle = 0; t.idleBurn = 0; t.idleWarned = false; t.travel = 0; t.pushTime = 0; continue; }
-      // 本 tick 自己开出去的距离（不含被别的坦克推开的部分）
-      if (t.step > 0.25) { t.travel += t.step; t.pushTime = 0; }
-      else if (t.move !== 0 && t.blocked) t.pushTime += DT;
-      else t.pushTime = 0;
-
-      if (t.travel >= PHYS.idleRadius) {
-        t.travel = 0; t.pushTime = 0;
-        t.ax = t.x; t.ay = t.y;
-        t.idle = 0; t.idleBurn = 0; t.idleWarned = false;
+      if (cramped) { t.idle = 0; t.idleBurn = 0; t.idleWarned = false; continue; }
+      const dx = t.x - t.ax, dy = t.y - t.ay;
+      if (dx * dx + dy * dy > r2) {
+        t.ax = t.x; t.ay = t.y; t.idle = 0; t.idleBurn = 0; t.idleWarned = false;
         continue;
       }
-      if (t.pushTime > 0 && t.pushTime < PHYS.idleBlockGrace) continue;
       t.idle += DT;
       if (t.idle >= PHYS.idleWarn && !t.idleWarned) {
         t.idleWarned = true;
@@ -751,7 +739,6 @@ function createTankEngine() {
           if (res.hit) t.blocked = true;
           t.x = res.x; t.y = res.y;
         }
-        t.step = Math.hypot(t.x - px, t.y - py);
         t.vx = (t.x - px) / DT; t.vy = (t.y - py) / DT;
       }
       separateTanks(state);
