@@ -177,20 +177,25 @@ function getRaw(rawPath) {
     ok('收到第一份快照（2 辆坦克）', snap1.tanks.length === 2);
     ok('快照里的坦克都活着', snap1.tanks.every((r) => (r[5] & 1) === 1));
 
-    // 移动同步：把目标点放在车头左侧 90°，必定触发转向；位移只要求 > 5px（可能被墙挡住）
-    const spawnA = snap1.tanks.find((r) => r[0] === 1);
-    const left = spawnA[3] + Math.PI / 2;
+    // 移动同步：依次尝试 8 个方向（出生点可能贴墙，单一方向容易被挡住），取最大位移与最大转角
     const reach = (mapA.map.cellSize || 32) * 8;
-    const target = { x: spawnA[1] + Math.cos(left) * reach, y: spawnA[2] + Math.sin(left) * reach };
-    const mover = setInterval(() => A.send({ t: 'in', x: target.x, y: target.y, fire: false }), 33);
-    await sleep(1500);
-    clearInterval(mover);
+    let bestDist = 0, bestAng = 0;
+    for (let k = 0; k < 8; k++) {
+      const dir = (Math.PI / 4) * k;
+      const start = A.last((m) => m.t === 'snap').tanks.find((r) => r[0] === 1);
+      const target = { x: start[1] + Math.cos(dir) * reach, y: start[2] + Math.sin(dir) * reach };
+      const mover = setInterval(() => A.send({ t: 'in', x: target.x, y: target.y, fire: false }), 33);
+      await sleep(700);
+      clearInterval(mover);
+      const now = A.last((m) => m.t === 'snap').tanks.find((r) => r[0] === 1);
+      bestDist = Math.max(bestDist, Math.hypot(now[1] - start[1], now[2] - start[2]));
+      bestAng = Math.max(bestAng, Math.abs(Math.atan2(Math.sin(now[3] - start[3]), Math.cos(now[3] - start[3]))));
+      if (bestDist > 5 && bestAng > 0.5) break;
+    }
     const snapNow = A.last((m) => m.t === 'snap');
     const tank1A = snapNow.tanks.find((r) => r[0] === 1);
-    const dist = Math.hypot(tank1A[1] - spawnA[1], tank1A[2] - spawnA[2]);
-    const dAng = Math.abs(Math.atan2(Math.sin(tank1A[3] - spawnA[3]), Math.cos(tank1A[3] - spawnA[3])));
-    ok('服务器按输入转动坦克（角度变化 > 0.5 rad）', dAng > 0.5, '转角 ' + dAng.toFixed(2) + ' rad');
-    ok('服务器按输入移动坦克（位移 > 5px）', dist > 5, '位移 ' + Math.round(dist) + 'px');
+    ok('服务器按输入转动坦克（角度变化 > 0.5 rad）', bestAng > 0.5, '转角 ' + bestAng.toFixed(2) + ' rad');
+    ok('服务器按输入移动坦克（位移 > 5px）', bestDist > 5, '位移 ' + Math.round(bestDist) + 'px');
     const snapB = B.last((m) => m.t === 'snap');
     const tank1B = snapB.tanks.find((r) => r[0] === 1);
     ok('两个客户端看到同一份世界（误差 ≤ 1px）',
