@@ -1239,7 +1239,7 @@ function onTick(me, world, api) {
     const zoneText = !z ? '' : nextIn == null ? (z.level > 0 ? ' · 🌋 熔岩已收完' : '') : ` · 🌋 ${z.level}/${z.maxLevel} 圈，下一圈 ${Math.max(0, nextIn).toFixed(1)}s`;
     const suddenText = st.sudden && st.phase === 'playing' ? ` · ⚔ 决胜时刻，还剩 ${Math.max(0, Math.ceil(st.sudden.left))}s` : '';
     const clock = st.sudden ? `还剩 ${Math.max(0, Math.ceil(st.sudden.left))}s` : `剩余 ${Math.max(0, Math.ceil(cfg.roundTime - st.roundTime))}s`;
-    const modeName = (b.net ? '🌐 联机对战' : b.humanId ? '🖱 人机对战' : (cfg.mode === 'arena' ? '限时混战' : cfg.mode === 'score' ? '♾ 无限积分' : '淘汰赛')) + (b.swarm ? ' · 🐝 简易 AI' : '');
+    const modeName = (b.net ? (b.spectate ? '👀 联机观战' : '🌐 联机对战') : b.humanId ? '🖱 人机对战' : (cfg.mode === 'arena' ? '限时混战' : cfg.mode === 'score' ? '♾ 无限积分' : '淘汰赛')) + (b.swarm ? ' · 🐝 简易 AI' : '');
     const me = b.humanId ? st.byId[b.humanId] : null;
     const meDead = me && !me.alive ? ' · 你已淘汰，观战中' : '';
     const meIdle = me && me.alive && me.idle >= 4 ? ` · ⏱ 停留 ${me.idle.toFixed(1)}s，快移动！` : '';

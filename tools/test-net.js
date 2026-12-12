@@ -53,8 +53,9 @@ function startServer() {
 
 // ---------------------------------------------------------------- 客户端
 class Client {
-  constructor(name) {
+  constructor(name, token) {
     this.name = name;
+    this.token = token || '';
     this.msgs = [];
     this.closed = false;
   }
@@ -64,7 +65,7 @@ class Client {
       const timer = setTimeout(() => reject(new Error(this.name + ' 连接超时')), 4000);
       this.ws.onopen = () => {
         clearTimeout(timer);
-        this.send({ t: 'hello', name: this.name });
+        this.send({ t: 'hello', name: this.name, token: this.token });
         resolve();
       };
       this.ws.onerror = (e) => { clearTimeout(timer); reject(new Error(this.name + ' 连接失败')); };
@@ -114,7 +115,7 @@ function getRaw(rawPath) {
     console.log('  ✓ 服务器启动');
 
     const A = new Client('测试A');
-    const B = new Client('测试B');
+    const B = new Client('测试B', 'tok-test-b');
     await A.connect();
     await B.connect();
     await A.wait((m) => m.t === 'welcome', 2000, 'welcome');
@@ -207,6 +208,24 @@ function getRaw(rawPath) {
     const afterBot = A.last((m) => m.t === 'snap').tanks.find((r) => r[0] === 2);
     const botMoved = Math.hypot(afterBot[1] - tank2Before[1], afterBot[2] - tank2Before[2]);
     ok('AI 接管后坦克继续行动（位移 > 5px）', botMoved > 5, '位移 ' + Math.round(botMoved) + 'px');
+
+    // 观战：房间已满（2/2）且进行中，仍可加入，拿到 tankId=0 的开局镜像
+    const C = new Client('观战C');
+    await C.connect();
+    C.send({ t: 'join', code, spectator: true });
+    const cStart = await C.wait((m) => m.t === 'start', 3000, '观战 start');
+    ok('观战中可加入进行中的满员房间', !!cStart && cStart.you.spectator === true && cStart.you.tankId === 0, JSON.stringify(cStart && cStart.you));
+    await C.wait((m) => m.t === 'snap', 2000, '观战 snap');
+    ok('观战者能收到快照', true);
+
+    // 断线重连：同一个 token 回来后拿回原来的坦克
+    const B2 = new Client('测试B', 'tok-test-b');
+    await B2.connect();
+    B2.send({ t: 'join', code, token: 'tok-test-b' });
+    const b2Start = await B2.wait((m) => m.t === 'start', 3000, '重连 start');
+    ok('断线重连回到原座位（tankId 不变）', !!b2Start && b2Start.you.tankId === 2, JSON.stringify(b2Start && b2Start.you));
+    const rejoinEv = await A.wait((m) => m.t === 'snap' && (m.ev || []).some((e) => e && e.type === 'netReconnect'), 3000, 'netReconnect');
+    ok('重连后广播 netReconnect', !!rejoinEv);
 
     // 静态文件越界防护
     const bad = await getRaw('/..%2f..%2fpackage.json');

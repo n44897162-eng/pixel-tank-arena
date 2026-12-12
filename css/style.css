@@ -442,3 +442,14 @@ body.is-mobile.force-rot #battleView {
 /* 局内“名字”开关 */
 #btnNames.on { color: var(--accent); border-color: rgba(255,205,117,0.45); }
 body.is-mobile #btnNames { padding: 4px 7px; font-size: 11px; }
+
+/* 房间设置：坦克数 / 地图 / 熔岩 / 时长 / 回合 */
+.net-num { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--dim); }
+.net-num input, .net-num select {
+  width: 58px; padding: 3px 5px; border-radius: 5px; border: 1px solid var(--line);
+  background: var(--panel2); color: var(--text); font: inherit; font-size: 12px;
+}
+.net-num select { width: 62px; }
+#netRounds { width: 42px; }
+#netRoundTime { width: 52px; }
+.net-num.hidden { display: none; }

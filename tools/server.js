@@ -26,7 +26,7 @@ const { attachWebSocket } = require('./net/ws');
 const { loadBuiltins, createBot } = require('./net/bots');
 
 const ROOT = path.join(__dirname, '..');
-const VERSION = '1.6.12';
+const VERSION = '1.7.0';
 const TICK = 30;                                  // 服务器模拟频率（与游戏引擎一致）
 const SNAPSHOT_EVERY = 2;                         // 每 2 个 tick 发一次快照
 const SNAPSHOT_HZ = TICK / SNAPSHOT_EVERY;        // = 15Hz
@@ -168,9 +168,11 @@ function roomInfo(room, forClient) {
   return {
     code: room.code, hostId: room.hostId, hostName: room.hostName,
     youAreHost: !!(forClient && forClient.id === room.hostId),
+    youAreSpectator: !!(forClient && forClient.spectator),
     phase: room.phase, settings: room.settings,
-    players: humans.map((c) => ({ id: c.id, name: c.name, ready: !!c.ready })).slice(0, room.settings.tankCount),
+    players: humans.map((c) => ({ id: c.id, name: c.name, ready: !!c.ready, spec: !!c.spectator })),
     maxPlayers: Math.min(CFG.maxPlayersPerRoom, room.settings.tankCount),
+    spectators: humans.filter((c) => c.spectator).length,
   };
 }
 function pushRoomInfo(room) {
@@ -185,6 +187,7 @@ function leaveRoom(client, reason) {
   const room = rooms.get(client.roomCode);
   client.roomCode = null;
   client.ready = false;
+  client.spectator = false;
   if (!room) return;
   room.memberIds = room.memberIds.filter((id) => id !== client.id);
   // 对局中离开：AI 接管这辆坦克
@@ -220,8 +223,25 @@ function takeOverWithBot(room, tankId) {
   return bot.name;
 }
 
+// 给一个客户端发“开局 + 地图”：真人座位带自己的 tankId，观战者 tankId=0
+function seatSendStart(c, room, seat) {
+  const s = room.settings, state = room.state;
+  send(c, {
+    t: 'start',
+    code: room.code,
+    you: { tankId: seat ? seat.tankId : 0, name: c.name, host: c.id === room.hostId, spectator: !seat },
+    config: {
+      mode: s.mode, mapSize: s.mapSize, seed: state.config.seed, rounds: s.rounds, roundTime: s.roundTime, duration: s.duration,
+      items: s.items, lava: s.lava, lavaSpeed: s.lavaSpeed, cols: state.config.cols, rows: state.config.rows,
+      scoreCap: state.config.scoreCap, winBonus: state.config.winBonus, soloHold: state.config.soloHold,
+    },
+    tanks: state.tanks.map((t) => ({ id: t.id, name: t.name, author: t.author, color: t.color, human: !!room.seats.find((x) => x.tankId === t.id && x.clientId) })),
+  });
+  send(c, { t: 'map', map: mapJSON(state.map) });
+}
+
 function startMatch(room) {
-  const humans = connectedClients(room).slice(0, room.settings.tankCount);
+  const humans = connectedClients(room).filter((c) => !c.spectator).slice(0, room.settings.tankCount);
   if (!humans.length) return;
   const s = room.settings;
   const total = Math.max(2, s.tankCount);
@@ -264,7 +284,7 @@ function startMatch(room) {
     if (!t) return;
     c.roomCode = room.code;
     c.ready = true;
-    room.seats.push({ clientId: c.id, name: c.name, tankId: t.id, botName: '' });
+    room.seats.push({ clientId: c.id, name: c.name, tankId: t.id, botName: '', token: c.token || '' });
   });
   // 机器人（补足到 tankCount）
   botEntries.forEach((entry, k) => {
@@ -279,21 +299,9 @@ function startMatch(room) {
     bot.onStart();
     room.seats.push({ clientId: 0, name: t.name, tankId: t.id, botName: bot.name });
   });
-  // 每个人都收到一份带自己坦克 id 的开局消息
-  for (const c of humans) {
-    const seat = room.seats.find((x) => x.clientId === c.id);
-    send(c, {
-      t: 'start',
-      code: room.code,
-      you: { tankId: seat ? seat.tankId : 0, name: c.name, host: c.id === room.hostId },
-      config: {
-        mode: s.mode, mapSize: s.mapSize, seed, rounds: s.rounds, roundTime: s.roundTime, duration: s.duration,
-        items: s.items, lava: s.lava, lavaSpeed: s.lavaSpeed, cols: state.config.cols, rows: state.config.rows,
-        scoreCap: state.config.scoreCap, winBonus: state.config.winBonus, soloHold: state.config.soloHold,
-      },
-      tanks: state.tanks.map((t) => ({ id: t.id, name: t.name, author: t.author, color: t.color, human: !!room.seats.find((x) => x.tankId === t.id && x.clientId) })),
-    });
-    send(c, { t: 'map', map: mapJSON(state.map) });
+  // 每个人都收到一份带自己坦克 id 的开局消息（观战者 tankId=0）
+  for (const c of connectedClients(room)) {
+    seatSendStart(c, room, room.seats.find((x) => x.clientId === c.id));
   }
   pushRoomInfo(room);
   pushRoomList();
@@ -522,6 +530,7 @@ function handleMessage(client, text) {
   switch (msg.t) {
     case 'hello': {
       client.name = cleanName(msg.name, '玩家' + client.id);
+      client.token = String(msg.token || '').slice(0, 64);
       send(client, { t: 'welcome', id: client.id, name: client.name, server: CFG.name, version: VERSION, rooms: roomsPublic(), ais: BUILTIN_LIST });
       break;
     }
@@ -551,8 +560,29 @@ function handleMessage(client, text) {
       if (client.roomCode) return;
       const target = rooms.get(String(msg.code || '').toUpperCase());
       if (!target) { send(client, { t: 'err', msg: '房间不存在（代码可能过期了）' }); return; }
-      if (target.phase === 'playing') { send(client, { t: 'err', msg: '这局已经在打了，等结束再来' }); return; }
-      if (connectedClients(target).length >= Math.min(CFG.maxPlayersPerRoom, target.settings.tankCount)) { send(client, { t: 'err', msg: '房间满了' }); return; }
+      // 断线重连：凭 token 回到原来的座位（AI 会把坦克交还）
+      if (target.phase === 'playing' && target.state && client.token) {
+        const seat = target.seats.find((x) => x.token && x.token === client.token && !x.clientId);
+        if (seat) {
+          seat.clientId = client.id; seat.botName = '';
+          delete target.bots[seat.tankId];
+          delete target.botLast[seat.tankId];
+          if (target.memberIds.indexOf(client.id) < 0) target.memberIds.push(client.id);
+          client.roomCode = target.code; client.ready = true; client.spectator = false;
+          target.lastTouch = Date.now();
+          target.pendingEvents.push({ type: 'netReconnect', name: client.name });
+          seatSendStart(client, target, seat);
+          pushRoomInfo(target);
+          pushRoomList();
+          return;
+        }
+      }
+      const wantSpec = !!(msg.spectator || client.spectator);
+      const humans = connectedClients(target).filter((c) => !c.spectator);
+      const playing = target.phase === 'playing';
+      const full = humans.length >= Math.min(CFG.maxPlayersPerRoom, target.settings.tankCount);
+      if (playing && !wantSpec) { send(client, { t: 'err', msg: '这局已经在打了，等结束再来（也可以点“观战”）' }); return; }
+      if (full && !wantSpec) { send(client, { t: 'err', msg: '房间满了（也可以观战）' }); return; }
       // 同名自动加后缀
       const names = connectedClients(target).map((c) => c.name);
       if (names.indexOf(client.name) >= 0) {
@@ -562,7 +592,9 @@ function handleMessage(client, text) {
       }
       target.memberIds.push(client.id);
       target.lastTouch = Date.now();
-      client.roomCode = target.code; client.ready = false;
+      client.roomCode = target.code; client.ready = false; client.spectator = wantSpec;
+      // 对局中作为观战者加入：立刻补一份开局镜像（配置 + 地图），后续靠快照
+      if (playing && target.state) seatSendStart(client, target, null);
       pushRoomInfo(target);
       pushRoomList();
       break;
@@ -600,7 +632,7 @@ function handleMessage(client, text) {
       if (client.id !== room.hostId) { send(client, { t: 'err', msg: '只有房主能修改房间设置' }); return; }
       const src = msg.settings || {};
       const patch = {};
-      ['mode', 'scoreCap', 'tankCount', 'mapSize', 'items', 'lava', 'lavaSpeed', 'rounds', 'roundTime'].forEach((k) => {
+      ['mode', 'scoreCap', 'tankCount', 'mapSize', 'items', 'lava', 'lavaSpeed', 'rounds', 'roundTime', 'duration'].forEach((k) => {
         if (src[k] !== undefined) patch[k] = src[k];
       });
       room.settings = sanitizeSettings(Object.assign({}, room.settings, patch));
@@ -613,7 +645,7 @@ function handleMessage(client, text) {
     case 'start': {
       if (!room || room.phase === 'playing') return;
       if (client.id !== room.hostId) { send(client, { t: 'err', msg: '只有房主能开始对局' }); return; }
-      const waiting = connectedClients(room).filter((c) => c.id !== room.hostId && !c.ready);
+      const waiting = connectedClients(room).filter((c) => !c.spectator && c.id !== room.hostId && !c.ready);
       if (waiting.length) {
         send(client, { t: 'err', msg: '还有玩家没准备：' + waiting.map((c) => c.name || ('玩家' + c.id)).join('、') });
         return;
