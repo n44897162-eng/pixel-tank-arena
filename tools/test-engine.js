@@ -285,9 +285,9 @@ console.log('[9] 淘汰赛计分');
   const st = E.getStandings(state);
   check(state.over, '淘汰赛应在回合打完后结束');
   check(spawnEvents === 0, `淘汰赛中阵亡的坦克不应复活，出现 ${spawnEvents} 次复活`);
-  check(st.every(s => s.score === s.kills + 3 * s.wins), '淘汰赛得分应等于击杀数 + 3 × 活到最后的回合数');
+  check(st.every(s => s.score === s.kills + 1 * s.wins), '淘汰赛得分应等于击杀数 + 1 × 活到最后的回合数');
   const scoreA = st.find(x => x.id === a.id).score;
-  check(killsByA === 2 && a.wins === 2 && scoreA === 8, `A 两个回合各击毁 B 一次并活到最后应得 2 + 3×2 = 8 分，实际击毁 ${killsByA} 次、获胜 ${a.wins} 回合、得分 ${scoreA}`);
+  check(killsByA === 2 && a.wins === 2 && scoreA === 4, `A 两个回合各击毁 B 一次并活到最后应得 2 + 1×2 = 4 分，实际击毁 ${killsByA} 次、获胜 ${a.wins} 回合、得分 ${scoreA}`);
   check(b.deaths === 2 && c.kills === 0, `B 应两次被 A 击毁，C 一辆都没击毁，实际 B 阵亡 ${b.deaths}、C 击杀 ${c.kills}`);
   check(st[0].id === a.id && st[0].rank === 1, '击毁数最多的 A 应排第一');
   console.log(`  得分 ${st.map(s => s.name + ':' + s.score).join(' ')}（A 击毁 ${killsByA} 次、获胜 ${a.wins} 回合，C 被罚站淘汰 ${idleDeaths} 次），全程无复活`);
@@ -375,7 +375,7 @@ console.log('[11] 寻路避开熔岩');
 }
 
 // 12) 决胜时刻：淘汰赛且开启熔岩蔓延时，最后一圈熔岩涌入的瞬间内部隔墙全部消失，回合不再受时限约束，
-//     改为每 5 秒全场掉 1 点血，直到只剩一人（唯一幸存者 +3 分）。关闭熔岩蔓延则不会出现
+//     改为每 5 秒全场掉 1 点血，直到只剩一人（唯一幸存者 +1 分）。关闭熔岩蔓延则不会出现
 console.log('[12] 决胜时刻（熔岩收完 → 隔墙消失 → 决出胜者）');
 {
   const R = require(path.join(__dirname, '..', 'js', 'runtime.js'))();
@@ -426,7 +426,7 @@ console.log('[12] 决胜时刻（熔岩收完 → 隔墙消失 → 决出胜者�
   check(suddenDeaths === 2 && state.tanks.every(t => t.kills === 0 && t.selfKills === 0), `三次掉血后应淘汰 2 辆且无人记击杀，实际淘汰 ${suddenDeaths} 辆`);
   // 三辆坦克生命同时耗尽：按“战功”留下一个（击杀 → 伤害 → 阵亡少 → 编号小），这里战功全相同 → 编号最小的 A 胜出
   check(endEv && endEv.winnerId === state.tanks[0].id, `生命同时耗尽时应由战功最高的坦克胜出，实际 winnerId = ${endEv && endEv.winnerId}`);
-  check(state.tanks[0].wins === 1 && E.getStandings(state).find(s => s.id === state.tanks[0].id).score === 3, '决胜胜者应 +3 分');
+  check(state.tanks[0].wins === 1 && E.getStandings(state).find(s => s.id === state.tanks[0].id).score === 1, '决胜胜者应 +1 分');
   check(drainTimes.length === 3 && drainTimes.every((v, i) => Math.abs(v - (lastRing + 5 * (i + 1))) < 0.1), `应每 5 秒掉一次血（${lastRing + 5}/${lastRing + 10}/${lastRing + 15} 秒），实际 ${drainTimes.map(v => v.toFixed(2)).join('/')}`);
   check(timeLeftAfter !== null && Math.abs(timeLeftAfter - 45) < 0.04, `决胜时刻的 world.timeLeft 应是决胜时限的剩余秒数（约 45），实际 ${timeLeftAfter && timeLeftAfter.toFixed(2)}`);
   check(suddenView && suddenView.total === 45 && suddenView.drainEvery === 5, 'world.sudden 应给出决胜时限与掉血间隔');
@@ -473,7 +473,7 @@ console.log('[13] 无限积分模式规则');
   const v = E.createMatch({ mode: 'survival', mapSize: 'medium', seed: 5, rounds: 1, roundTime: 30, tanks: [{ name: 'A' }, { name: 'B' }] });
   v.tanks[1].alive = false; v.tanks[1].hp = 0;
   E.step(v, null);
-  check(v.phase === 'roundEnd' && E.scoreOf(v, v.tanks[0]) === 3, '淘汰赛规则未被改动（独存立即结束、+3 分）');
+  check(v.phase === 'roundEnd' && E.scoreOf(v, v.tanks[0]) === 1, '淘汰赛规则未被改动（独存立即结束、+1 分）');
   console.log('  击杀 +1、独存 5 秒结算、自动下一局与分数上限都正常，淘汰赛行为不变');
 }
 

@@ -1100,7 +1100,7 @@ function createTankEngine() {
     return n;
   }
 
-  // 淘汰赛一回合结束：唯一幸存者 wins +1（每 1 次 +3 分，见 scoreOf）
+  // 淘汰赛一回合结束：唯一幸存者 wins +1（每 1 次 +1 分，见 scoreOf）
   function endRound(state) {
     const survivors = state.tanks.filter(t => t.alive);
     const winner = survivors.length === 1 ? survivors[0] : null;
@@ -1160,7 +1160,7 @@ function createTankEngine() {
       return;
     }
 
-    // 淘汰赛：阵亡不复活，每击毁一辆 +1 分，活到最后再 +3 分；只剩一人或时间到则本回合结束
+    // 淘汰赛：阵亡不复活，每击毁一辆 +1 分，活到最后再 +1 分；只剩一人或时间到则本回合结束
     if (state.phase === 'playing') {
       const s = state.sudden;
       if (s) {
@@ -1186,7 +1186,7 @@ function createTankEngine() {
   }
 
   // 得分：限时混战 = 击杀 - 阵亡；淘汰赛 = 击杀 + 3 × 活到最后的回合数；无限积分 = 击杀 + 1 × 活到最后的局数
-  const WIN_BONUS = 3;
+  const WIN_BONUS = 1;
   function scoreOf(state, t) {
     if (state.mode === 'arena') return t.kills - t.deaths;
     const bonus = state.config && state.config.winBonus != null ? state.config.winBonus : WIN_BONUS;

@@ -68,7 +68,7 @@ has(`安全区面积不足地图 40%`);
 has(`不足地图 42%`);
 has(`每 ${E.SUDDEN_DRAIN} 秒失去`);
 has(`最多再进行 ${E.SUDDEN_TIME} 秒`);
-check(E.WIN_BONUS === 3 && doc.includes('额外 +3') && doc.includes('+ 3 × 回合胜'), '文档应写明回合胜 +3 分');
+check(E.WIN_BONUS === 1 && doc.includes('额外 +1') && doc.includes('+ 1 × 回合胜'), '文档应写明回合胜 +1 分');
 has('每 3 秒尝试生成一个');
 has('道具存活 25 秒');
 has('min(6, max(2, round(存活坦克数 / 3)))');
