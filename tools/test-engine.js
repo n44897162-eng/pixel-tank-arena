@@ -222,13 +222,13 @@ console.log('[7] 熔岩圈（独立开关，两种模式通用）');
   console.log(`  第 1 圈 ${levelAt[1].toFixed(2)}s，第 6 圈 ${levelAt[6].toFixed(2)}s 收完，A 于 ${aDeathKind === 'zone' ? '圈内' : '圈外'}阵亡，最终 ${level} 圈；限时混战 36s 涌入第 1 圈`);
 }
 
-// 8) 罚站规则：原地不动（含原地抖动）满 8 秒开始掉血；走动不受影响；烧毁不算自灭
+// 8) 罚站规则：站着不动/原地打转满 8 秒开始掉血；小幅来回移动与走动不受影响；烧毁不算自灭
 console.log('[8] 罚站规则');
 {
   const state = E.createMatch({ seed: 31, lava: false, duration: 30, tanks: [{ name: 'A' }, { name: 'B' }, { name: 'C' }] });
   const [a, b, c] = state.tanks;
   a.x = 5.5 * E.CELL; a.y = 7.5 * E.CELL;       // A 原地打转
-  b.x = 20.5 * E.CELL; b.y = 7.5 * E.CELL;      // B 原地来回抖动（前进 3 tick、倒车 5 tick，净位移为 0）
+  b.x = 20.5 * E.CELL; b.y = 7.5 * E.CELL;      // B 原地来回小幅移动（前进 3 tick、倒车 5 tick，净位移为 0，但累计里程在涨）
   a.angle = 0; b.angle = 0;
   let prevA = a.hp, prevB = b.hp, prevC = c.hp;
   const hitTimes = { a: [], b: [] }, idleLefts = {};
@@ -249,9 +249,9 @@ console.log('[8] 罚站规则');
   }
   const near = (arr, want) => arr.length === want.length && arr.every((v, i) => Math.abs(v - want[i]) < 0.04);
   check(near(hitTimes.a, [10, 12]), `A 应从 10 秒起每 2 秒掉 1 点血（第 3 次即阵亡），实际 ${hitTimes.a.map(v => v.toFixed(2)).join('/')}`);
-  check(near(hitTimes.b, [10, 12]), `原地抖动的 B 同样应在 10/12 秒掉血，实际 ${hitTimes.b.map(v => v.toFixed(2)).join('/')}`);
-  check(warnA === 2 && warnB === 2, `A/B 每条命应各收到 1 次罚站警告（共 2 条命），实际 ${warnA}/${warnB}`);
-  check(aDeath !== null && Math.abs(aDeath - 14) < 0.04 && bDeath !== null, `A 应在 14 秒被罚站烧毁，实际 ${aDeath}`);
+  check(hitTimes.b.length === 0, `来回小幅移动的 B 应算“动过”、不被罚站，实际掉血 ${hitTimes.b.map(v => v.toFixed(2)).join('/')}`);
+  check(warnA === 2 && warnB === 0, `A 每条命各收到 1 次罚站警告、B 一直在动不该有警告，实际 ${warnA}/${warnB}`);
+  check(aDeath !== null && Math.abs(aDeath - 14) < 0.04 && bDeath === null, `只有 A 应在 14 秒被罚站烧毁（B 不该死），实际 A=${aDeath} B=${bDeath}`);
   check(a.selfKills === 0 && state.tanks.every(t => t.kills === 0), '罚站烧毁不算自灭，也不给任何人记击杀');
   check(cHits === 0 && c.deaths === 0, `一直在走的 C 不应被罚站规则伤害，受击 ${cHits} 次`);
   check(aRespawn === 1 && a.alive, `限时混战中 A 被烧毁后应复活，复活 ${aRespawn} 次`);
@@ -477,5 +477,65 @@ console.log('[13] 无限积分模式规则');
   console.log('  击杀 +1、独存 5 秒结算、自动下一局与分数上限都正常，淘汰赛行为不变');
 }
 
+// 14) 罚站判定：按累计里程算“动过”（绕圈/小幅抖动算动，顶墙有宽限）
+console.log('[14] 罚站判定（累计里程 + 顶墙宽限）');
+{
+  const H = E.helpers;
+  const mk = () => E.createMatch({ mode: 'arena', mapSize: 'large', seed: 7, duration: 30, lava: false, tanks: [{ name: 'T' }] });
+  const openSpot = (s) => {
+    const map = s.map, cs = map.cellSize;
+    let best = { x: map.width / 2, y: map.height / 2 }, bestR = -1;
+    for (let cy = 1; cy < map.rows - 1; cy++) for (let cx = 1; cx < map.cols - 1; cx++) {
+      const x = (cx + 0.5) * cs, y = (cy + 0.5) * cs;
+      let r = 0;
+      for (let rr = 4; rr <= 20; rr += 2) { if (H.resolveCircle(map, x, y, rr).hit) break; r = rr; }
+      if (r > bestR) { bestR = r; best = { x, y }; }
+    }
+    return best;
+  };
+  const run = (s, sec, act) => {
+    let burns = 0, first = null;
+    for (let i = 0; i < Math.round(sec * E.TICK_RATE); i++) {
+      const hp = s.tanks[0].hp;
+      E.step(s, [act(s)]);
+      if (s.tanks[0].hp < hp) { burns++; if (first == null) first = s.time; }
+      if (!s.tanks[0].alive) break;
+    }
+    return { burns, first };
+  };
+
+  const still = mk();
+  const r1 = run(still, 16, () => ({ move: 0, turn: 0 }));
+  check(r1.burns >= 2 && r1.first > 9.8 && r1.first < 10.4, `原地不动应在停满 ${E.PHYS.idleBurn}s 后开始掉血（约 10s），实际 ${r1.first && r1.first.toFixed(2)}s`);
+
+  const circle = mk();
+  { const p = openSpot(circle); circle.tanks[0].x = p.x; circle.tanks[0].y = p.y; circle.tanks[0].angle = 0; }
+  const r2 = run(circle, 16, () => ({ move: 1, turn: 1 }));
+  check(r2.burns === 0 && circle.tanks[0].idle < 1.2, `绕小圈（半径约 15px）应算“动过”、不罚站，实际掉血 ${r2.burns} 次`);
+
+  const wiggle = mk();
+  { const p = openSpot(wiggle); wiggle.tanks[0].x = p.x; wiggle.tanks[0].y = p.y; wiggle.tanks[0].angle = 0; }
+  const r3 = run(wiggle, 16, (s) => ({ move: Math.floor(s.time / 0.2) % 2 ? 1 : -1, turn: 0 }));
+  check(r3.burns === 0, `来回小幅移动（每 0.2 秒换向）应算“动过”、不罚站，实际掉血 ${r3.burns} 次`);
+
+  const spin = mk();
+  { const p = openSpot(spin); spin.tanks[0].x = p.x; spin.tanks[0].y = p.y; spin.tanks[0].angle = 0; }
+  const r4 = run(spin, 16, () => ({ move: 0, turn: 1 }));
+  check(r4.burns >= 2, '原地打转不算动过，仍然会被罚站');
+
+  // 顶着墙开：前 2.5 秒冻结计时，第一次掉血不早于 12.5s（8 起算 + 2.5 宽限 + 2 周期）
+  const wall = mk();
+  {
+    const map = wall.map, cs = map.cellSize;
+    let found = null;
+    for (let cy = 1; cy < map.rows - 1 && !found; cy++) for (let cx = 1; cx < map.cols - 1; cx++) {
+      if (!H.cellOpen(map, cx, cy, 1)) { found = { x: (cx + 0.5) * cs, y: (cy + 0.5) * cs }; break; }
+    }
+    if (found) { wall.tanks[0].x = found.x; wall.tanks[0].y = found.y; wall.tanks[0].angle = 0; }
+  }
+  const r5 = run(wall, 18, () => ({ move: 1, turn: 0 }));
+  check(r5.burns >= 1 && r5.first > 12.3, `顶墙推不动时应有 ${E.PHYS.idleBlockGrace}s 宽限（第一次掉血 ≥12.5s），实际 ${r5.first && r5.first.toFixed(2)}s`);
+  console.log(`  站着不动约 ${r1.first.toFixed(1)}s 开始掉血；绕小圈/来回抖动不掉血；原地转仍罚站；顶墙第一次掉血 ${r5.first.toFixed(1)}s（含 ${E.PHYS.idleBlockGrace}s 宽限）`);
+}
 console.log(failures ? `\n共 ${failures} 项失败` : '\n全部通过 ✓');
 process.exit(failures ? 1 : 0);

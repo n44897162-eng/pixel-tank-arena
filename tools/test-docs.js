@@ -60,7 +60,8 @@ row('单次 onTick 时间预算', '150 毫秒');
 
 has('一格 32 像素'); has('小 19×11、中 25×15、大 31×19'); has('墙体厚 4 像素');
 check(E.MAX_TANKS === 300 && new RegExp('2～' + E.MAX_TANKS + ' 辆').test(doc), `文档应写明最多 ${E.MAX_TANKS} 辆`);
-has(`离开锚点 ${P.idleRadius} 像素`);
+has(`累计开够 ${P.idleRadius} 像素`);
+has(`${P.idleBlockGrace} 秒`);
 has(`原地不动满 ${P.idleWarn} 秒`);
 has(`原地不动满 ${P.idleBurn} 秒`);
 has(`每 ${P.idlePeriod} 秒失去 1 点生命`);

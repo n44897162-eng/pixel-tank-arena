@@ -608,8 +608,8 @@ function onTick(me, world, api) {
       '<tr><td>effects</td><td>身上 buff 列表 [{type, remaining}]</td></tr>' +
       '<tr><td>shield cloaked protected blocked</td><td>护盾 / 隐身 / 出生保护 / 本tick撞墙</td></tr>' +
       '<tr><td>move turn</td><td>上一个 tick 实际执行的移动/转向输入</td></tr>' +
-      `<tr><td>idle idleLeft</td><td>罚站：原地不动了多久(s) / 再过几秒开始掉血（离开 ${P.idleRadius} 像素才算动过）</td></tr>` +
-      '<tr><td>anchorX anchorY</td><td>判定“原地”的锚点坐标，离它够远罚站计时才会清零</td></tr>' +
+      `<tr><td>idle idleLeft</td><td>罚站：原地不动了多久(s) / 再过几秒开始掉血（累计行驶 ${P.idleRadius} 像素才算动过）</td></tr>` +
+      '<tr><td>anchorX anchorY</td><td>最近一次“算动过”的位置，leaveSpot() 用它选远离方向</td></tr>' +
       '<tr><td>inLava</td><td>自己是否站在熔岩里（关闭熔岩蔓延时恒为 false）</td></tr>' +
       '<tr><td>cell kills deaths score</td><td>所在格 / 击杀 / 阵亡 / 得分</td></tr></table>' +
       '<h4>world</h4>' +
@@ -656,7 +656,8 @@ function onTick(me, world, api) {
       `<tr><td>移动速度</td><td>${P.tankSpeed} px/s</td><td>射击间隔</td><td>${P.fireCooldown}s</td></tr>` +
       `<tr><td>转向速度</td><td>${P.turnSpeed} rad/s</td><td>子弹反弹</td><td>${P.bulletBounces} 次</td></tr>` +
       `<tr><td>生命</td><td>${P.maxHp}</td><td>在场子弹上限</td><td>${P.maxBullets}</td></tr>` +
-      `<tr><td>罚站判定半径</td><td>${P.idleRadius} px</td><td>罚站掉血</td><td>停满 ${P.idleBurn}s 起，每 ${P.idlePeriod}s 扣 1</td></tr></table>`;
+      `<tr><td>罚站判定半径</td><td>${P.idleRadius} px</td><td>罚站掉血</td><td>停满 ${P.idleBurn}s 起，每 ${P.idlePeriod}s 扣 1</td></tr>` +
+      `<tr><td>顶墙宽限</td><td>${P.idleBlockGrace}s</td><td>罚站计步</td><td>累计行驶 ${P.idleRadius}px 算动过</td></tr></table>`;
   }
 
   function buildRules() {
