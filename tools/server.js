@@ -26,7 +26,7 @@ const { attachWebSocket } = require('./net/ws');
 const { loadBuiltins, createBot } = require('./net/bots');
 
 const ROOT = path.join(__dirname, '..');
-const VERSION = '1.6.11';
+const VERSION = '1.6.12';
 const TICK = 30;                                  // 服务器模拟频率（与游戏引擎一致）
 const SNAPSHOT_EVERY = 2;                         // 每 2 个 tick 发一次快照
 const SNAPSHOT_HZ = TICK / SNAPSHOT_EVERY;        // = 15Hz
@@ -304,7 +304,10 @@ const HUMAN_DEADZONE = 12;
 const SWARM_TANKS = 80;      // 超过这个数量：不跑策略沙箱，改用内置简易 AI（与浏览器一致）
 
 function humanAction(state, tank, input) {
-  if (!input || !isFinite(input.x) || !isFinite(input.y)) return { move: 0, turn: 0, fire: false };
+  // 注意：JSON 里 NaN 会变成 null，而 isFinite(null) === true。必须严格要求 number，
+  // 否则“鼠标移出画布”会被当成瞄准 (0,0)，坦克一直往左上角开。
+  if (!input || typeof input.x !== 'number' || typeof input.y !== 'number') return { move: 0, turn: 0, fire: false };
+  if (!isFinite(input.x) || !isFinite(input.y)) return { move: 0, turn: 0, fire: false };
   const dx = input.x - tank.x, dy = input.y - tank.y;
   const dist = Math.hypot(dx, dy);
   let turn = 0, move = 0;
@@ -359,7 +362,9 @@ function simulate(room) {
     const seat = room.seats.find((s) => s.tankId === t.id && s.clientId);
     if (seat) {
       const c = clients.get(seat.clientId);
-      actions[i] = c && c.ws && !c.ws.closed ? humanAction(state, t, c.input) : null;
+      // 输入超过 2 秒没刷新（切后台 / 网络卡住）就停车，避免坦克带着旧目标一直跑
+      const fresh = c && c.ws && !c.ws.closed && c.input && (Date.now() - (c.input.at || 0) < 2000);
+      actions[i] = fresh ? humanAction(state, t, c.input) : null;
     } else if (room.swarm) {
       actions[i] = swarmAction(state, t);
     } else {
@@ -599,6 +604,9 @@ function handleMessage(client, text) {
         if (src[k] !== undefined) patch[k] = src[k];
       });
       room.settings = sanitizeSettings(Object.assign({}, room.settings, patch));
+      // 已在房间里的人必须都有座位：不能把坦克数量调到比在线玩家还少
+      const need = connectedClients(room).length;
+      if (room.settings.tankCount < need) room.settings.tankCount = need;
       pushRoomInfo(room);
       break;
     }
@@ -619,8 +627,10 @@ function handleMessage(client, text) {
       const seat = room.seats.find((s) => s.clientId === client.id);
       if (!seat) return;
       client.input = {
-        x: isFinite(msg.x) ? clamp(num(msg.x), -10000, 10000) : NaN,
-        y: isFinite(msg.y) ? clamp(num(msg.y), -10000, 10000) : NaN,
+        // 严格 number 判断：JSON 会把 NaN 序列化成 null，isFinite(null) 却是 true，
+        // 不拦住的话“鼠标移出画布”会被当成瞄准 (0,0)。
+        x: typeof msg.x === 'number' && isFinite(msg.x) ? clamp(msg.x, -10000, 10000) : NaN,
+        y: typeof msg.y === 'number' && isFinite(msg.y) ? clamp(msg.y, -10000, 10000) : NaN,
         fire: !!msg.fire,
         at: Date.now(),
       };

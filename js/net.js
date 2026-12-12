@@ -18,7 +18,9 @@
   const SNAP_HZ = 15;
   const SNAP_MS = 1000 / SNAP_HZ;
   const RENDER_DELAY = SNAP_MS * 2.5;
-  const INPUT_HZ = 60;
+  // 网络越好，回放缓冲越小（最低 1.6 帧 ≈ 107ms），操作更跟手
+  function interpDelay() { return rtt > 150 ? SNAP_MS * 2.5 : rtt > 80 ? SNAP_MS * 2 : SNAP_MS * 1.6; }
+  const INPUT_HZ = 30;   // 服务器 30 tick/s，60Hz 上报纯属浪费带宽（还会挤占消息预算）
   const PING_EVERY_MS = 5000;
 
   let ws = null;
@@ -518,7 +520,7 @@
     const snaps = b.snaps;
     if (!snaps.length) return;
     const st = b.state;
-    const target = now - RENDER_DELAY;
+    const target = now - interpDelay();
     let a = snaps[0], c = snaps[snaps.length - 1];
     for (let i = snaps.length - 1; i > 0; i--) {
       if (snaps[i - 1].rx <= target) { a = snaps[i - 1]; c = snaps[i]; break; }
