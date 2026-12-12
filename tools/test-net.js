@@ -53,8 +53,9 @@ function startServer() {
 
 // ---------------------------------------------------------------- 客户端
 class Client {
-  constructor(name) {
+  constructor(name, token) {
     this.name = name;
+    this.token = token || '';
     this.msgs = [];
     this.closed = false;
   }
@@ -64,7 +65,7 @@ class Client {
       const timer = setTimeout(() => reject(new Error(this.name + ' 连接超时')), 4000);
       this.ws.onopen = () => {
         clearTimeout(timer);
-        this.send({ t: 'hello', name: this.name });
+        this.send({ t: 'hello', name: this.name, token: this.token });
         resolve();
       };
       this.ws.onerror = (e) => { clearTimeout(timer); reject(new Error(this.name + ' 连接失败')); };
@@ -114,7 +115,7 @@ function getRaw(rawPath) {
     console.log('  ✓ 服务器启动');
 
     const A = new Client('测试A');
-    const B = new Client('测试B');
+    const B = new Client('测试B', 'tok-test-b');
     await A.connect();
     await B.connect();
     await A.wait((m) => m.t === 'welcome', 2000, 'welcome');
@@ -140,9 +141,24 @@ function getRaw(rawPath) {
     ok('玩家加入后房间人数为 2', roomBoth.room.players.length === 2);
     ok('新玩家默认未准备', roomBoth.room.players.some((p) => p.id === B.msgs.find((m) => m.t === 'welcome').id && !p.ready));
 
+    // 房间聊天（发送者自己也会收到广播）
+    B.send({ t: 'chat', text: '  你好   世界  ' });
+    const chatSelf = await B.wait((m) => m.t === 'chat', 2000, 'chat 回显');
+    const chatPeer = await A.wait((m) => m.t === 'chat', 2000, 'chat 广播');
+    ok('聊天空白被整理', chatSelf.text === '你好 世界', JSON.stringify(chatSelf.text));
+    ok('聊天广播给同房间玩家', chatPeer.text === '你好 世界' && chatPeer.from === '测试B', JSON.stringify(chatPeer));
+    A.send({ t: 'chat', text: '太快了吗' });
+    A.send({ t: 'chat', text: '再来一条' });
+    const chatErr = await A.wait((m) => m.t === 'err' && /太快/.test(m.msg), 2000, 'chat 限流');
+    ok('聊天限流（0.5 秒 1 条）', !!chatErr);
+    await sleep(600);
+    A.send({ t: 'chat', text: '限流之后' });
+    const chatOk = await B.wait((m) => m.t === 'chat' && m.text === '限流之后', 2000, 'chat 恢复');
+    ok('限流结束后可继续发言', !!chatOk);
+
     // 未准备时拒绝开局
     A.send({ t: 'start' });
-    const err = await A.wait((m) => m.t === 'err', 2000, 'err');
+    const err = await A.wait((m) => m.t === 'err' && /准备/.test(m.msg), 2000, 'err');
     ok('有玩家未准备时拒绝开局', /准备/.test(err.msg), err.msg);
 
     // 准备 → 开局
@@ -192,6 +208,24 @@ function getRaw(rawPath) {
     const afterBot = A.last((m) => m.t === 'snap').tanks.find((r) => r[0] === 2);
     const botMoved = Math.hypot(afterBot[1] - tank2Before[1], afterBot[2] - tank2Before[2]);
     ok('AI 接管后坦克继续行动（位移 > 5px）', botMoved > 5, '位移 ' + Math.round(botMoved) + 'px');
+
+    // 观战：房间已满（2/2）且进行中，仍可加入，拿到 tankId=0 的开局镜像
+    const C = new Client('观战C');
+    await C.connect();
+    C.send({ t: 'join', code, spectator: true });
+    const cStart = await C.wait((m) => m.t === 'start', 3000, '观战 start');
+    ok('观战中可加入进行中的满员房间', !!cStart && cStart.you.spectator === true && cStart.you.tankId === 0, JSON.stringify(cStart && cStart.you));
+    await C.wait((m) => m.t === 'snap', 2000, '观战 snap');
+    ok('观战者能收到快照', true);
+
+    // 断线重连：同一个 token 回来后拿回原来的坦克
+    const B2 = new Client('测试B', 'tok-test-b');
+    await B2.connect();
+    B2.send({ t: 'join', code, token: 'tok-test-b' });
+    const b2Start = await B2.wait((m) => m.t === 'start', 3000, '重连 start');
+    ok('断线重连回到原座位（tankId 不变）', !!b2Start && b2Start.you.tankId === 2, JSON.stringify(b2Start && b2Start.you));
+    const rejoinEv = await A.wait((m) => m.t === 'snap' && (m.ev || []).some((e) => e && e.type === 'netReconnect'), 3000, 'netReconnect');
+    ok('重连后广播 netReconnect', !!rejoinEv);
 
     // 静态文件越界防护
     const bad = await getRaw('/..%2f..%2fpackage.json');

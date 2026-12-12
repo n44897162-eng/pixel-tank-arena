@@ -18,7 +18,9 @@
   const SNAP_HZ = 15;
   const SNAP_MS = 1000 / SNAP_HZ;
   const RENDER_DELAY = SNAP_MS * 2.5;
-  const INPUT_HZ = 30;
+  // 网络越好，回放缓冲越小（最低 1.6 帧 ≈ 107ms），操作更跟手
+  function interpDelay() { return rtt > 150 ? SNAP_MS * 2.5 : rtt > 80 ? SNAP_MS * 2 : SNAP_MS * 1.6; }
+  const INPUT_HZ = 30;   // 服务器 30 tick/s，60Hz 上报纯属浪费带宽（还会挤占消息预算）
   const PING_EVERY_MS = 5000;
 
   let ws = null;
@@ -30,15 +32,66 @@
   let room = null;          // 服务器下发的 room 快照
   let roomCode = '';
   let roomList = [];
+  let aiList = [];   // 服务器内置策略清单（欢迎消息里下发）
   let pendingStart = null;  // 收到 start 但还没收到地图
   let startInfo = null;     // {tanks[], config, you}
   let battle = null;        // 联机对局运行时
   let rtt = 0;
   let pingSentAt = 0;
   let pingTimer = 0;
+  const chatLines = [];
   let roomListTimer = 0;
   let inputTimer = 0;
-  let aim = { x: NaN, y: NaN, fire: false };
+  let aim = { x: NaN, y: NaN, fire: false, throttle: null };
+  // 断线重连：token 存 sessionStorage，同一标签页重连后服务器凭它把原来的坦克还给你
+  const TOKEN = (function () {
+    try {
+      let t = sessionStorage.getItem('pta.net.token');
+      if (!t) { t = Math.random().toString(36).slice(2) + Date.now().toString(36); sessionStorage.setItem('pta.net.token', t); }
+      return t;
+    } catch (e) { return 't' + Date.now().toString(36); }
+  })();
+  let reconnectTries = 0;
+  let wantReconnect = false;
+  let reconnectCode = '';
+  let leavingNow = false;
+  let lastGlobalErrorAt = 0;
+
+  // 邀请链接：?room=ABCD（或 ?join=ABCD）打开即自动连接并加入房间
+  const INVITE_CODE = (function () {
+    try {
+      const q = new URLSearchParams(location.search);
+      return (q.get('room') || q.get('join') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+    } catch (e) { return ''; }
+  })();
+  let pendingJoin = INVITE_CODE;
+  let inviteAuto = '';   // 邀请链接来的房间码：满员/进行中时自动转观战
+
+  function inviteUrl() {
+    return location.origin + location.pathname + '?room=' + roomCode;
+  }
+
+  // 非 HTTPS 页面没有 navigator.clipboard，退回到 textarea + execCommand，再不行弹窗让用户手动复制
+  function copyText(text, done) {
+    const legacy = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) done(); else window.prompt('复制邀请链接：', text);
+      } catch (e) { window.prompt('复制邀请链接：', text); }
+    };
+    if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, legacy);
+    } else legacy();
+  }
 
   const $ = (id) => document.getElementById(id);
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -80,9 +133,17 @@
     ws.onopen = () => {
       connected = true; everConnected = true;
       myName = ($('netName').value || '').trim().slice(0, 12);
-      send({ t: 'hello', name: myName });
+      send({ t: 'hello', name: myName, token: TOKEN });
       setStatus('已连接', 'good');
       updateUi();
+      if (wantReconnect && reconnectTries > 0) {
+        const code = reconnectCode || roomCode;
+        if (code) send({ t: 'join', code, token: TOKEN });
+      } else if (pendingJoin) {
+        inviteAuto = pendingJoin;
+        joinRoom(pendingJoin);
+        pendingJoin = '';
+      }
     };
     ws.onmessage = (e) => {
       let msg;
@@ -91,7 +152,20 @@
     };
     ws.onclose = () => {
       connected = false;
-      if (battle) { const b = battle; battle = null; try { App.internal.endBattle(); } catch (err) {} toast('与服务器断开连接，对局已结束', 'err'); }
+      if (inputTimer) { clearInterval(inputTimer); inputTimer = 0; }
+      // 对局中断线：先不退局，尝试凭 token 回到原座位
+      if (battle && !leavingNow) {
+        reconnectCode = roomCode;
+        setStatus('断线，正在重连…', 'wait');
+        tryReconnect();
+        return;
+      }
+      if (battle) {
+        const b = battle; battle = null;
+        if (b.interpTimer) { clearInterval(b.interpTimer); b.interpTimer = 0; }
+        try { App.internal.endBattle(); } catch (err) {}
+        toast('与服务器断开连接，对局已结束', 'err');
+      }
       setStatus(everConnected ? '连接已断开' : '连不上服务器', 'bad');
       updateUi();
     };
@@ -99,10 +173,30 @@
   }
 
   function disconnect() {
+    leavingNow = true;
     if (ws) { try { ws.close(); } catch (e) {} }
     ws = null; connected = false; room = null; roomCode = '';
     setStatus('未连接', '');
     updateUi();
+  }
+
+  // 对局中断线：退避重连（最多 6 次），失败才真正结束对局
+  function tryReconnect() {
+    if (reconnectTries >= 6) {
+      wantReconnect = false;
+      const b = battle; battle = null;
+      if (b && b.interpTimer) { clearInterval(b.interpTimer); b.interpTimer = 0; }
+      try { App.internal.endBattle(); } catch (e) {}
+      toast('重连失败，对局已结束', 'err');
+      setStatus('连接已断开', 'bad');
+      updateUi();
+      return;
+    }
+    reconnectTries++;
+    updateHint();
+    setTimeout(() => {
+      if (battle || reconnectCode) { wantReconnect = true; connect(); }
+    }, 700 * reconnectTries);
   }
 
   function send(obj) {
@@ -121,20 +215,121 @@
     }
     host.innerHTML = roomList.map((r) => (
       '<button class="net-room" data-code="' + r.code + '">' +
-      '<b>' + r.code + '</b><span>' + (r.mode === 'arena' ? '限时混战' : '淘汰赛') + ' · ' + r.tankCount + ' 辆</span>' +
+      '<b>' + r.code + '</b><span>' + modeLabel(r.mode) + ' · ' + r.tankCount + ' 辆</span>' +
       '<em>' + r.players + ' 人 · 房主 ' + escapeHtml(r.host || '—') + '</em></button>'
     )).join('');
   }
+
+  const modeLabel = (mode) => (mode === 'arena' ? '限时混战' : mode === 'score' ? '♾ 无限积分' : '淘汰赛');
 
   function escapeHtml(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
   function playerRow(p, you, host) {
-    const cls = 'net-player' + (you ? ' you' : '');
+    const cls = 'net-player' + (you ? ' you' : '') + (p.spec ? ' spec' : '');
     return '<div class="' + cls + '"><span class="dot ' + (p.ready ? 'ok' : '') + '"></span>' +
       '<b>' + escapeHtml(p.name) + '</b>' + (host ? '<em>房主</em>' : '') + (you ? '<em>你</em>' : '') +
-      '<span class="tag">' + (host ? '无需准备' : (p.ready ? '已准备' : '未准备')) + '</span></div>';
+      '<span class="tag">' + (p.spec ? '👀 观战' : host ? '无需准备' : (p.ready ? '已准备' : '未准备')) + '</span></div>';
+  }
+
+  function renderAiPicker(room) {
+    const box = $('netAi');
+    if (!box) return;
+    const chosen = (room.settings.ai || []).slice();
+    if (room.youAreHost && room.phase !== 'playing') {
+      const all = !chosen.length;
+      box.innerHTML = '<div class="net-ai-title">电脑玩家策略<span>' + (all ? '不勾选 = 全部随机' : '已选 ' + chosen.length + ' 种') + '</span></div>' +
+        '<div class="net-ai-list">' + aiList.map((a) =>
+          '<label class="net-ai-item"><input type="checkbox" value="' + escapeHtml(a.id) + '"' + (all || chosen.indexOf(a.id) >= 0 ? ' checked' : '') + '>' +
+          '<span>' + escapeHtml(a.name) + '</span><em>' + escapeHtml(a.author || 'AI') + '</em></label>').join('') + '</div>';
+      box.querySelectorAll('input').forEach((cb) => cb.addEventListener('change', () => {
+        if (!roomCode) return;
+        const ids = Array.prototype.map.call(box.querySelectorAll('input:checked'), (x) => x.value);
+        send({ t: 'ai', ids });
+      }));
+    } else {
+      const names = aiList.filter((a) => chosen.indexOf(a.id) >= 0).map((a) => a.name);
+      box.innerHTML = names.length
+        ? '<div class="net-ai-title">电脑玩家策略</div><div class="net-ai-names">' + escapeHtml(names.join('、')) + '</div>'
+        : '';
+    }
+  }
+
+  function renderRoomSettings(room) {
+    const box = $('netRoomSettings');
+    if (!box) return;
+    const editable = room.youAreHost && room.phase !== 'playing' && connected;
+    box.classList.toggle('hidden', !editable);
+    if (!editable) return;
+    box.querySelectorAll('[data-mode]').forEach((btn) => {
+      btn.classList.toggle('on', btn.dataset.mode === room.settings.mode);
+      btn.onclick = () => {
+        if (!roomCode || room.settings.mode === btn.dataset.mode) return;
+        send({ t: 'settings', settings: { mode: btn.dataset.mode } });
+      };
+    });
+    const cap = $('netScoreCap');
+    if (cap && document.activeElement !== cap) cap.value = room.settings.scoreCap || 0;
+    if (cap && !cap.__bound) {
+      cap.__bound = true;
+      cap.addEventListener('change', () => {
+        const v = Math.max(0, Math.min(999, Math.round(Number(cap.value) || 0)));
+        cap.value = v;
+        if (roomCode) send({ t: 'settings', settings: { scoreCap: v } });
+      });
+    }
+    box.classList.toggle('score-mode', room.settings.mode === 'score');
+
+    // 数值/下拉项：显示时回填，change 时发给服务器（服务器负责最终夹取）
+    const s = room.settings;
+    const setVal = (id, v) => { const el = $(id); if (el && document.activeElement !== el) el.value = v; };
+    setVal('netTankCount', s.tankCount);
+    setVal('netMapSize', s.mapSize);
+    setVal('netLavaSpeed', String(s.lavaSpeed));
+    setVal('netDuration', s.duration);
+    setVal('netRounds', s.rounds);
+    setVal('netRoundTime', s.roundTime);
+    const dBox = $('netDurationBox'), rBox = $('netRoundBox');
+    if (dBox) dBox.classList.toggle('hidden', s.mode !== 'arena');
+    if (rBox) rBox.classList.toggle('hidden', s.mode !== 'survival');
+    const numFields = [
+      ['netTankCount', 'tankCount', Number, 2, 300],
+      ['netDuration', 'duration', Number, 30, 1800],
+      ['netRounds', 'rounds', Number, 1, 20],
+      ['netRoundTime', 'roundTime', Number, 15, 600],
+      ['netLavaSpeed', 'lavaSpeed', Number, 0.5, 3],
+    ];
+    numFields.forEach(([id, key, cast, lo, hi]) => {
+      const el = $(id);
+      if (!el || el.__bound) return;
+      el.__bound = true;
+      el.addEventListener('change', () => {
+        let v = cast(el.value);
+        if (!isFinite(v)) return;
+        v = clamp(v, lo, hi);
+        if (key === 'rounds' || key === 'tankCount') v = Math.round(v);
+        el.value = v;
+        if (roomCode) send({ t: 'settings', settings: { [key]: v } });
+      });
+    });
+    const mapSel = $('netMapSize');
+    if (mapSel && !mapSel.__bound) {
+      mapSel.__bound = true;
+      mapSel.addEventListener('change', () => {
+        if (roomCode) send({ t: 'settings', settings: { mapSize: mapSel.value } });
+      });
+    }
+    [['netItems', 'items'], ['netLava', 'lava']].forEach(([id, key]) => {
+      const el = $(id);
+      if (!el) return;
+      el.checked = !!s[key];
+      if (el.__bound) return;
+      el.__bound = true;
+      el.addEventListener('change', () => {
+        if (roomCode) send({ t: 'settings', settings: { [key]: el.checked } });
+      });
+    });
   }
 
   function renderRoom() {
@@ -146,21 +341,27 @@
     if (lobby) lobby.classList.toggle('hidden', inRoom);
     if (!inRoom) return;
     $('netRoomCode').textContent = room.code;
+    const linkEl = $('netLink');
+    if (linkEl) linkEl.textContent = inviteUrl();
     $('netPlayers').innerHTML = room.players.length
       ? room.players.map((p) => playerRow(p, p.id === myId, p.id === room.hostId)).join('')
       : '<div class="net-empty">等待玩家加入…</div>';
-    $('netRoomMeta').textContent = (room.settings.mode === 'arena' ? '限时混战' : '淘汰赛') +
+    renderAiPicker(room);
+    renderRoomSettings(room);
+    $('netRoomMeta').textContent = modeLabel(room.settings.mode) +
       ' · ' + room.settings.tankCount + ' 辆（真人最多 ' + room.maxPlayers + '）' +
       (room.settings.mode === 'arena'
         ? ' · ' + room.settings.duration + ' 秒'
-        : ' · ' + room.settings.rounds + ' 回合×' + room.settings.roundTime + ' 秒') +
+        : room.settings.mode === 'score'
+          ? (room.settings.scoreCap > 0 ? ' · 目标 ' + room.settings.scoreCap + ' 分' : ' · 不限分，一直打') + ' · 独存 5 秒结束一局'
+          : ' · ' + room.settings.rounds + ' 回合×' + room.settings.roundTime + ' 秒') +
       (room.settings.lava ? ' · 熔岩 ' + room.settings.lavaSpeed + '×' : ' · 熔岩关闭') +
       (room.phase === 'playing' ? ' · 对局中' : room.phase === 'ended' ? ' · 上一局已结束' : '');
     const me = room.players.find((p) => p.id === myId);
-    const waiting = room.players.filter((p) => p.id !== room.hostId && !p.ready);
+    const waiting = room.players.filter((p) => !p.spec && p.id !== room.hostId && !p.ready);
     const readyBtn = $('netReady');
     if (readyBtn) {
-      readyBtn.classList.toggle('hidden', room.youAreHost);
+      readyBtn.classList.toggle('hidden', room.youAreHost || room.youAreSpectator);
       readyBtn.textContent = me && me.ready ? '✓ 已准备' : '准备';
       readyBtn.classList.toggle('accent', !(me && me.ready));
     }
@@ -204,7 +405,9 @@
         myId = msg.id;
         if (msg.name) myName = msg.name;
         if (!roomCode && msg.rooms) roomList = msg.rooms;
+        if (msg.ais) aiList = msg.ais;
         updateUi();
+        if (pendingJoin && !roomCode) { const code = pendingJoin; pendingJoin = ''; joinRoom(code); }
         break;
       case 'rooms':
         roomList = msg.rooms || [];
@@ -215,14 +418,29 @@
         roomCode = room.code;
         updateUi();
         break;
+      case 'chat':
+        onChat(msg);
+        break;
       case 'left':
         room = null; roomCode = '';
         updateUi();
         openModal();
         break;
-      case 'err':
-        toast(msg.msg || '服务器拒绝了操作', 'err');
+      case 'err': {
+        const text = msg.msg || '服务器拒绝了操作';
+        // 邀请链接进满员/进行中的房间：自动转成观战，别把人挡在门外
+        if (inviteAuto && /满|已经在打/.test(text)) {
+          const code = inviteAuto;
+          inviteAuto = '';
+          send({ t: 'join', code, spectator: true, token: TOKEN });
+          toast('房间正在对战，以观战身份进入', 'warn');
+          break;
+        }
+        inviteAuto = '';
+        if (pendingJoin) pendingJoin = '';
+        toast(text, 'err');
         break;
+      }
       case 'pong':
         if (pingSentAt) rtt = Math.round(performance.now() - pingSentAt);
         updateHint();
@@ -279,32 +497,52 @@
     const hooks = App.internal;
     if (!hooks) return;
     const cfg = startMsg.config;
-    if (battle) { try { hooks.endBattle(); } catch (e) {} }
+    const spectator = !startMsg.you || !startMsg.you.tankId;
+    leavingNow = false;
+    wantReconnect = false;
+    reconnectTries = 0;
+    inviteAuto = '';
+    if (battle) {
+      if (battle.interpTimer) { clearInterval(battle.interpTimer); battle.interpTimer = 0; }
+      try { hooks.endBattle(); } catch (e) {}
+    }
     const tanks = (startMsg.tanks || []).map(makeTankDef);
     const state = {
       tick: 0, time: 0, dt: 1 / 30, round: 1, roundTime: cfg.roundTime, phase: 'playing',
       mode: cfg.mode, config: {
         mode: cfg.mode, mapSize: cfg.mapSize, seed: cfg.seed, rounds: cfg.rounds, roundTime: cfg.roundTime,
         duration: cfg.duration, items: cfg.items, lava: cfg.lava, lavaSpeed: cfg.lavaSpeed, cols: cfg.cols, rows: cfg.rows,
+        scoreCap: cfg.scoreCap || 0, winBonus: cfg.winBonus != null ? cfg.winBonus : 3, soloHold: cfg.soloHold || 5,
       },
       map: mapMsg ? normalizeMap(mapMsg) : null,
-      zone: null, sudden: null, tanks, byId: {}, bullets: [], items: [], beams: [], events: [],
+      zone: null, sudden: null, solo: null, tanks, byId: {}, bullets: [], items: [], beams: [], events: [],
       result: null,
     };
     for (const t of tanks) state.byId[t.id] = t;
-    const brains = tanks.map((t) => makeStubBrain(t, t.id === startMsg.you.tankId));
+    const myTankId = spectator ? 0 : startMsg.you.tankId;
+    const brains = tanks.map((t) => makeStubBrain(t, t.id === myTankId));
     const b = {
       state, brains, running: true, paused: false, speed: 1, selectedId: 0, showDebug: false,
-      showEffects: false, feed: [], selDebug: [], selLogs: [], humanId: startMsg.you.tankId, env: {},
-      net: true, snaps: [], statRows: null,
+      showEffects: false, feed: [], selDebug: [], selLogs: [], humanId: myTankId, env: {},
+      net: true, spectate: spectator, snaps: [], statRows: null,
     };
     battle = b;
     App.battle = b;
     hooks.switchView('battle');
-    try { App.internal.renderer.setSelf(b.humanId); App.internal.renderer.pingSelf(); } catch (e) {}
-    $('battleView').classList.add('human-mode');
-    const hint = $('humanHint');
-    if (hint) { hint.classList.remove('hidden'); hint.textContent = '🌐 联机 · 🖱 移动：朝光标 · 左键：开火 · 空格：标记我'; }
+    if (spectator) {
+      try { App.internal.renderer.setSelf(null); } catch (e) {}
+      $('battleView').classList.remove('human-mode');
+      const hint = $('humanHint');
+      if (hint) {
+        hint.classList.remove('hidden');
+        hint.textContent = '👀 观战中 · 聊天请打开房间面板（🌐 联机对战）';
+      }
+    } else {
+      try { App.internal.renderer.setSelf(b.humanId); App.internal.renderer.pingSelf(); } catch (e) {}
+      $('battleView').classList.add('human-mode');
+      const hint = $('humanHint');
+      if (hint) { hint.classList.remove('hidden'); hint.textContent = '🌐 联机 · 🖱 移动：朝光标 · 左键：开火 · 空格：标记我'; }
+    }
     const pb = $('btnPause');
     if (pb) { pb.disabled = true; pb.textContent = '🌐 联机中'; }
     const speedSeg = $('segSpeed');
@@ -313,9 +551,9 @@
     App.hudTimer = setInterval(() => { try { hooks.updateHud(); } catch (e) {} }, 200);
     // 首帧的 HUD
     try { hooks.updateBattleInfo(); hooks.renderStandings(); hooks.renderFeed(); hooks.renderInspector(); } catch (e) {}
-    // 输入上报
+    // 输入上报（观战者不上报）
     if (inputTimer) clearInterval(inputTimer);
-    inputTimer = setInterval(sendInput, Math.round(1000 / INPUT_HZ));
+    if (!spectator) inputTimer = setInterval(sendInput, Math.round(1000 / INPUT_HZ));
     // 标签页在后台时 rAF 会被节流/暂停，镜像位置不能只靠渲染帧推进：
     // 用 30Hz 定时器做插值，保证 HUD/状态始终是“现在”的
     if (b.interpTimer) clearInterval(b.interpTimer);
@@ -328,7 +566,7 @@
       }, PING_EVERY_MS);
     }
     bindBattleInput(b);
-    aim = { x: NaN, y: NaN, fire: false };
+    aim = { x: NaN, y: NaN, fire: false, throttle: null };
     closeModal();
   }
 
@@ -374,6 +612,7 @@
       ? { level: s.zone[1], maxLevel: s.zone[1], startAt: 0, interval: 0, timer: 0, done: true }
       : { level: s.zone[0], maxLevel: s.zone[1], startAt: 0, interval: s.zone[2], timer: 0 }) : null;
     st.sudden = s.sudden ? { left: s.sudden[0], nextDrain: s.sudden[1], drainEvery: 5 } : null;
+    st.solo = s.solo == null ? null : s.solo;
     // 离散状态（位置由 beforeDraw 插值）
     for (const row of s.tanks || []) {
       const t = st.byId[row[0]];
@@ -410,7 +649,7 @@
     const snaps = b.snaps;
     if (!snaps.length) return;
     const st = b.state;
-    const target = now - RENDER_DELAY;
+    const target = now - interpDelay();
     let a = snaps[0], c = snaps[snaps.length - 1];
     for (let i = snaps.length - 1; i > 0; i--) {
       if (snaps[i - 1].rx <= target) { a = snaps[i - 1]; c = snaps[i]; break; }
@@ -447,13 +686,105 @@
         bu.y = r1[3] + (r2b[3] - r1[3]) * alpha;
       }
     }
-    // 时间类倒计时用“最新快照 - 流逝”近似，避免等到下一帧才动
+    // 时间类倒计时用“最新快照 - 流逝”近似，避免等到下一帧才动；熔岩倒计时以快照里的“距下一圈”为准
     const age = (now - snaps[snaps.length - 1].rx) / 1000;
-    if (st.zone && st.zone.interval != null && !st.zone.done) st.zone.timer = clamp(st.zone.interval - age, 0, st.zone.interval);
     if (st.sudden) st.sudden.left = Math.max(0, st.sudden.left - age);
     for (const it of st.items) it.ttl = Math.max(0, it.ttl - age);
     for (const bm of st.beams) bm.ttl = Math.max(0, bm.ttl - age);
+    // 本地玩家预测：画面延迟 107ms，但自己的坦克要立刻响应
+    if (b.humanId) {
+      const lt = st.byId[b.humanId];
+      if (lt) b.predTarget = { x: lt.x, y: lt.y, angle: lt.angle };
+    }
+    predictLocal(b, now);
     b.lastFrameAt = now;
+  }
+
+  // 用鼠标目标点按引擎物理步进本地坦克，再用快照纠偏（误差越大拉得越快，超过 80px 直接归位）
+  function predictLocal(b, now) {
+    if (!b.humanId || b.spectate) return;
+    const P = App.internal && App.internal.engine && App.internal.engine.PHYS;
+    const st = b.state;
+    const t = st.byId[b.humanId];
+    if (!P || !t) { b.pred = null; return; }
+    if (!t.alive) { b.pred = null; return; }
+    if (!b.pred) { b.pred = { x: t.x, y: t.y, angle: t.angle }; b.predAt = now; }
+    let dt = (now - (b.predAt || now)) / 1000;
+    b.predAt = now;
+    if (!(dt > 0)) return;
+    if (dt > 0.12) dt = 0.12;
+    const px = b.pred.x, py = b.pred.y;
+    if (isFinite(aim.x) && isFinite(aim.y)) {
+      const dx = aim.x - b.pred.x, dy = aim.y - b.pred.y;
+      const dist = Math.hypot(dx, dy);
+      let d = Math.atan2(dy, dx) - b.pred.angle;
+      d = ((d + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+      const dAngle = clamp(d, -P.turnSpeed * dt, P.turnSpeed * dt);
+      b.pred.angle += dAngle;
+      // 角度差大时先原地转（和 humanAction 一致）
+      const thr = typeof aim.throttle === 'number' && isFinite(aim.throttle) ? aim.throttle : (dist > 12 ? 1 : 0);
+      const move = thr <= 0.02 ? 0 : Math.min(1, thr) * (Math.abs(d) > 1.15 ? 0.35 : 1);
+      if (move) {
+        b.pred.x += Math.cos(b.pred.angle) * P.tankSpeed * move * dt;
+        b.pred.y += Math.sin(b.pred.angle) * P.tankSpeed * move * dt;
+      }
+    }
+    if (b.predTarget) {
+      const ex = b.predTarget.x - b.pred.x, ey = b.predTarget.y - b.pred.y;
+      const err = Math.hypot(ex, ey);
+      if (err > 80) { b.pred.x = b.predTarget.x; b.pred.y = b.predTarget.y; b.pred.angle = b.predTarget.angle; }
+      else if (err > 1) { const k = Math.min(0.35, dt * 3); b.pred.x += ex * k; b.pred.y += ey * k; }
+    }
+    t.x = b.pred.x; t.y = b.pred.y; t.angle = b.pred.angle;
+    t.vx = dt > 0 ? (t.x - px) / dt : 0; t.vy = dt > 0 ? (t.y - py) / dt : 0;
+    t.move = 1;
+  }
+
+  // ============================================================ 房间聊天
+  function escHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+  function renderChat() {
+    const host = $('netChatLog');
+    if (!host) return;
+    host.innerHTML = chatLines.length
+      ? chatLines.slice(-30).map((m) => `<div class="net-chat-line"><b>${escHtml(m.from)}</b>${escHtml(m.text)}</div>`).join('')
+      : '<div class="net-empty">还没有人说话，打个招呼吧</div>';
+    host.scrollTop = host.scrollHeight;
+  }
+
+  function pushChat(from, text) {
+    chatLines.push({ from, text });
+    while (chatLines.length > 60) chatLines.shift();
+    renderChat();
+  }
+
+  function onChat(msg) {
+    const from = msg.from || '玩家', text = String(msg.text || '').slice(0, 120);
+    if (!text) return;
+    pushChat(from, text);
+    if (battle) toast(`💬 ${from}：${text}`);
+  }
+
+  function sendChat(text) {
+    const s = String(text || '').trim().slice(0, 120);
+    if (!s || !roomCode) return;
+    send({ t: 'chat', text: s });
+  }
+
+  function bindChat() {
+    const input = $('netChatInput'), btn = $('netChatSend');
+    if (input && !input.__chatBound) {
+      input.__chatBound = true;
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); sendChat(input.value); input.value = ''; }
+      });
+    }
+    if (btn && !btn.__chatBound) { btn.__chatBound = true; btn.addEventListener('click', () => { sendChat(input && input.value); if (input) input.value = ''; }); }
+    document.querySelectorAll('.net-quick').forEach((el) => {
+      if (el.__chatBound) return;
+      el.__chatBound = true;
+      el.addEventListener('click', () => sendChat(el.dataset.text || el.textContent));
+    });
   }
 
   // ============================================================ 结算
@@ -520,8 +851,17 @@
   }
 
   function sendInput() {
-    if (!battle || !connected) return;
-    send({ t: 'in', x: aim.x, y: aim.y, fire: aim.fire });
+    if (!battle || !connected || battle.spectate) return;
+    const msg = { t: 'in', x: aim.x, y: aim.y, fire: aim.fire };
+    if (typeof aim.throttle === 'number' && isFinite(aim.throttle)) msg.throttle = aim.throttle;
+    send(msg);
+  }
+
+  // 手机摇杆用：直接给世界坐标 + 油门（throttle 0..1），不走鼠标那套
+  function setWorldAim(x, y, fire, throttle) {
+    aim.x = x; aim.y = y; aim.fire = !!fire;
+    aim.throttle = (typeof throttle === 'number' && isFinite(throttle)) ? throttle : null;
+    sendInput();
   }
 
   // ============================================================ 房间动作
@@ -535,11 +875,11 @@
     } });
   }
 
-  function joinRoom(code) {
+  function joinRoom(code, spectator) {
     if (!connected) { toast('先连接服务器', 'err'); return; }
     const c = String(code || '').trim().toUpperCase();
     if (!/^[A-Z0-9]{3,8}$/.test(c)) { toast('房间码是 4 位字母数字', 'err'); return; }
-    send({ t: 'join', code: c });
+    send({ t: 'join', code: c, spectator: !!spectator, token: TOKEN });
   }
 
   function leaveRoom() {
@@ -549,6 +889,7 @@
   }
 
   function leaveBattle() {
+    leavingNow = true;
     send({ t: 'leave' });
     if (inputTimer) { clearInterval(inputTimer); inputTimer = 0; }
     const b = battle;
@@ -562,6 +903,7 @@
   }
 
   function backToRoom() {
+    leavingNow = true;
     if (inputTimer) { clearInterval(inputTimer); inputTimer = 0; }
     if (battle && battle.interpTimer) clearInterval(battle.interpTimer);
     battle = null;
@@ -580,6 +922,7 @@
     const m = $('netModal');
     if (!m) return;
     m.classList.remove('hidden');
+    renderChat();
     if (!roomListTimer) {
       // 房间列表每 3 秒自动刷新一次（只在“还没进房间”时发，避免打扰）
       roomListTimer = setInterval(() => {
@@ -598,8 +941,10 @@
   function init() {
     const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
     bind('netConnect', () => { if (connected) disconnect(); else connect(); });
+    bindChat();
     bind('netCreate', createRoom);
     bind('netJoin', () => joinRoom($('netCode').value));
+    bind('netWatch', () => joinRoom($('netCode').value, true));
     bind('netRefresh', () => send({ t: 'rooms' }));
     bind('netReady', () => { if (room) send({ t: 'ready', on: !(room.players.find((p) => p.id === myId) || {}).ready }); });
     bind('netStart', () => { if (room && room.youAreHost) { closeModal(); send({ t: 'start' }); } });
@@ -607,9 +952,8 @@
     bind('netClose', () => { if (!roomCode) closeModal(); else toast('先离开房间再关闭面板', 'err'); });
     bind('netCopy', () => {
       if (!roomCode) return;
-      const done = () => toast('房间码已复制：' + roomCode);
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(roomCode).then(done, () => toast('房间码：' + roomCode));
-      else toast('房间码：' + roomCode);
+      const url = inviteUrl();
+      copyText(url, () => toast('邀请链接已复制：' + url));
     });
     const rooms = $('netRooms');
     if (rooms) rooms.addEventListener('click', (e) => {
@@ -635,9 +979,8 @@
       });
     }
     updateUi();
+    if (INVITE_CODE && !connected) { openModal(); setTimeout(connect, 250); }
   }
-
-  // app.js 的帧循环在 draw 之前调用 beforeDraw，保证插值后的位置就是这一帧画出来的位置
   window.TankNet = {
     init,
     openModal,
@@ -646,6 +989,10 @@
     leaveBattle,
     backToRoom,
     again,
+    setWorldAim,
+    // 调试用：断开底层连接，验证自动重连（正常玩法不会调）
+    _drop: function () { if (ws) { try { ws.close(); } catch (e) {} } },
+    _state: function () { return { connected, roomCode, reconnecting: reconnectTries, battle: !!battle, tankId: battle && battle.humanId }; },
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

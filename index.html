@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <title>像素坦克竞技场 · AI 策略对战</title>
 <link rel="stylesheet" href="css/style.css">
 </head>
@@ -13,7 +13,7 @@
   <header class="topbar">
     <div>
       <div class="logo">▦ 像素坦克竞技场</div>
-      <div class="subtitle">AI 策略自动对战 · 1–40 辆坦克 · 随机迷宫 · 子弹反弹 · 随机道具 · 人机对战</div>
+      <div class="subtitle">AI 策略自动对战 · 1–60 辆坦克 · 随机迷宫 · 子弹反弹 · 随机道具 · 人机对战</div>
     </div>
     <div class="topbar-actions">
       <button id="btnRules" class="btn ghost">📖 规则与 API</button>
@@ -56,6 +56,7 @@
         <div class="row2">
           <label class="check"><input id="chkItems" type="checkbox" checked> 随机道具</label>
           <label class="check"><input id="chkLava" type="checkbox" checked> 熔岩蔓延</label>
+          <label class="check"><input id="chkNames" type="checkbox" checked> 显示坦克名字</label>
         </div>
       </div>
       <div class="field">
@@ -67,12 +68,24 @@
         <input id="inpSeed" type="text" placeholder="例如 42 / my-seed">
       </div>
       <div class="field">
-        <label>坦克数量：<b id="lblTankCount">6</b> / <span id="lblTankCap">40</span> <span class="hint">拖动滑块，上限可改</span></label>
-        <input id="inpTankCount" type="range" min="2" max="40" value="6">
-        <div class="field-inline">
-          <span class="hint">上限</span>
-          <input id="inpTankCap" type="number" min="2" max="40" step="1" value="40">
+        <label>坦克数量：<b id="lblTankCount">6</b> / <span id="lblTankCap">40</span> <span class="hint">拖动滑块，或点下面的档位</span></label>
+        <input id="inpTankCount" type="range" min="2" max="60" value="6">
+        <div class="seg tank-presets" id="tankPresets">
+          <button data-n="2">1v1</button>
+          <button data-n="10">10</button>
+          <button data-n="20">20</button>
+          <button data-n="30">30</button>
+          <button data-n="40">40</button>
+          <button data-n="60">60</button>
+          <button data-n="100">100</button>
+          <button data-n="200">200</button>
+          <button data-n="300">300</button>
         </div>
+        <div class="field-inline">
+          <span class="hint">上限（任意值，如 1000000）</span>
+          <input id="inpTankCap" type="number" min="2" max="1000000" step="1" value="40">
+        </div>
+        <div class="hint" id="tankCapHint"></div>
       </div>
       <button id="btnStart" class="btn primary big">▶ 开始对战</button>
       <button id="btnNet" class="btn net-open">🌐 联机对战 <span id="netBadge" class="net-badge">未连接</span></button>
@@ -86,6 +99,15 @@
         <button id="btnFillRandom" class="btn small">🎲 随机填充</button>
         <button id="btnClearRoster" class="btn small ghost">清空</button>
       </div>
+      <details id="fillPoolBox" class="fill-pool">
+        <summary>随机填充组 <span id="fillPoolCount" class="hint"></span></summary>
+        <div class="fill-pool-actions">
+          <button id="btnFillPoolAll" class="btn tiny ghost">全选</button>
+          <button id="btnFillPoolNone" class="btn tiny ghost">全不选</button>
+          <span class="hint">随机填充只会从勾选的策略里挑，同一策略可以重复出现</span>
+        </div>
+        <div id="fillPoolList" class="fill-pool-list"></div>
+      </details>
     </section>
 
     <!-- 策略库 -->
@@ -114,6 +136,7 @@
     <div id="battleInfo" class="battle-info">—</div>
     <div class="battle-controls">
       <span id="humanHint" class="hint hidden">🖱 移动：朝光标 · 左键：开火 · 空格：标记我 · P：暂停</span>
+      <span id="orientBadge" class="orient-badge mobile-only"></span>
       <div class="seg tiny" id="segSpeed">
         <button data-v="0.5">0.5×</button>
         <button data-v="1" class="active">1×</button>
@@ -122,14 +145,23 @@
       </div>
       <button id="btnPause" class="btn small">⏸ 暂停</button>
       <button id="btnGiveUp" class="btn small ghost">■ 结束并结算</button>
+      <button id="btnSideToggle" class="btn small ghost mobile-only" title="排行榜 / 战报 / 监视器">☰ 面板</button>
+      <button id="btnNames" class="btn small ghost" title="显示/隐藏坦克名字" aria-pressed="true">🏷 名字</button>
+      <button id="btnOrient" class="btn small ghost mobile-only" title="切换横屏 / 竖屏">↕ 竖屏</button>
     </div>
   </div>
   <div class="battle-main">
     <div class="canvas-wrap"><canvas id="gameCanvas"></canvas></div>
     <aside class="side">
-      <div class="panel"><h3>排行榜 <span class="hint">点击行可选中坦克</span></h3><div id="standingsBody" class="standings"></div></div>
-      <div class="panel"><h3>战报</h3><div id="feedBody" class="feed"></div></div>
-      <div class="panel">
+      <div class="side-tabs mobile-only" id="sideTabs">
+        <button data-tab="standings" class="active">排行</button>
+        <button data-tab="feed">战报</button>
+        <button data-tab="inspector">监视</button>
+        <button data-tab="close" class="side-close">✕</button>
+      </div>
+      <div class="panel side-panel" id="sideStandings"><h3>排行榜 <span class="hint">点击行可选中坦克</span></h3><div id="standingsBody" class="standings"></div></div>
+      <div class="panel side-panel" id="sideFeed"><h3>战报</h3><div id="feedBody" class="feed"></div></div>
+      <div class="panel side-panel" id="sideInspector">
         <h3>策略监视器
           <label class="check tiny"><input id="chkDebug" type="checkbox"> 调试图层</label>
         </h3>
@@ -137,9 +169,24 @@
       </div>
     </aside>
   </div>
+  <!-- 手机端触屏操作：左手摇杆转向/前进，右手开火 -->
+  <div id="touchControls" class="touch-controls hidden">
+    <div id="touchStick" class="touch-stick" aria-label="移动摇杆">
+      <div class="stick-ring"></div>
+      <div class="stick-knob" id="stickKnob"></div>
+    </div>
+    <button id="touchPing" class="touch-side" title="标记我的位置：让屏幕闪一下，方便找到自己"><span class="ico">📍</span><span class="cap">找我</span></button>
+    <button id="touchFire" class="touch-fire">开火</button>
+  </div>
+  <div id="rotateHint" class="rotate-hint">
+    <div class="rotate-card">
+      <div class="rotate-icon">📱↻</div>
+      <b>把手机横过来玩</b>
+      <span>横屏视野更大，摇杆和开火键也更顺手</span>
+      <button id="btnStayPortrait" class="btn small ghost">仍要竖屏玩</button>
+    </div>
+  </div>
 </div>
-
-<!-- ═══════════════════ 策略编辑器 ═══════════════════ -->
 <div id="editorModal" class="modal hidden">
   <div class="modal-box editor-box">
     <div class="modal-head">
@@ -206,6 +253,7 @@
         <button id="netCreate" class="btn primary">＋ 创建房间</button>
         <label>房间码 <input id="netCode" class="net-input code" maxlength="4" placeholder="ABCD"></label>
         <button id="netJoin" class="btn">加入</button>
+        <button id="netWatch" class="btn ghost" title="不占坦克位置，进去看别人打">👀 观战</button>
         <button id="netRefresh" class="btn ghost small">刷新列表</button>
       </div>
       <div id="netRooms" class="net-rooms"><div class="net-empty">还没有公开房间。创建一个，或者输入房间码加入。</div></div>
@@ -214,10 +262,64 @@
 
     <div id="netRoom" class="hidden">
       <div class="net-room-head">房间 <b id="netRoomCode">----</b>
-        <button id="netCopy" class="btn tiny ghost">复制房间码</button>
+        <button id="netCopy" class="btn tiny ghost">复制邀请链接</button>
         <span id="netRoomMeta" class="net-status"></span>
       </div>
       <div id="netPlayers" class="net-players"></div>
+      <div id="netRoomSettings" class="net-settings hidden">
+        <span class="net-settings-label">模式</span>
+        <button class="net-mode" data-mode="arena">限时混战</button>
+        <button class="net-mode" data-mode="survival">淘汰赛</button>
+        <button class="net-mode" data-mode="score">♾ 无限积分</button>
+        <label class="net-num">坦克数
+          <input id="netTankCount" type="number" min="2" max="300" step="1" title="不能少于在线人数">
+        </label>
+        <label class="net-num">地图
+          <select id="netMapSize">
+            <option value="small">小</option>
+            <option value="medium">中</option>
+            <option value="large">大</option>
+          </select>
+        </label>
+        <label class="net-num">熔岩
+          <select id="netLavaSpeed">
+            <option value="0.5">0.5×</option>
+            <option value="1">1×</option>
+            <option value="1.5">1.5×</option>
+            <option value="2">2×</option>
+            <option value="3">3×</option>
+          </select>
+        </label>
+        <label class="net-num" id="netDurationBox">时长
+          <input id="netDuration" type="number" min="30" max="1800" step="10"> 秒
+        </label>
+        <label class="net-num" id="netRoundBox">回合
+          <input id="netRounds" type="number" min="1" max="20"> ×
+          <input id="netRoundTime" type="number" min="15" max="600"> 秒
+        </label>
+        <label class="net-num"><input id="netItems" type="checkbox"> 道具</label>
+        <label class="net-num"><input id="netLava" type="checkbox"> 熔岩</label>
+        <label class="net-cap">分数上限
+          <input id="netScoreCap" type="number" min="0" max="999" step="1" value="0" title="0 = 不设上限">
+          <em>0 = 不限</em>
+        </label>
+      </div>
+      <div id="netAi" class="net-ai"></div>
+      <div id="netLink" class="net-tip net-link" title="点击全选后手动复制"></div>
+      <div class="net-tip">把邀请链接发给朋友，对方打开后会自动连接并加入本房间。</div>
+      <div class="net-chat">
+        <div id="netChatLog" class="net-chat-log"><div class="net-empty">还没有人说话，打个招呼吧</div></div>
+        <div class="net-chat-row">
+          <input id="netChatInput" class="net-input" maxlength="120" placeholder="说点什么…（回车发送，对局中以弹幕显示）">
+          <button id="netChatSend" class="btn tiny">发送</button>
+        </div>
+        <div class="net-quick-row">
+          <button class="net-quick btn tiny ghost" data-text="👍">👍</button>
+          <button class="net-quick btn tiny ghost" data-text="开打！">开打！</button>
+          <button class="net-quick btn tiny ghost" data-text="手下留情">手下留情</button>
+          <button class="net-quick btn tiny ghost" data-text="再来一局？">再来一局？</button>
+        </div>
+      </div>
       <div class="net-row">
         <button id="netReady" class="btn accent">准备</button>
         <button id="netStart" class="btn primary hidden">开始对局</button>
@@ -250,7 +352,14 @@
 <script src="strategies/sniper.js"></script>
 <script src="strategies/hunter.js"></script>
 <script src="strategies/deepseek.js"></script>
+<script src="strategies/gemini.js"></script>
+<script src="strategies/doubao2.js"></script>
+<script src="strategies/qwen.js"></script>
+<script src="strategies/kimi.js"></script>
+<script src="strategies/minimax.js"></script>
+<script src="strategies/gpt.js"></script>
 <script src="js/app.js"></script>
 <script src="js/net.js"></script>
+<script src="js/mobile.js"></script>
 </body>
 </html>

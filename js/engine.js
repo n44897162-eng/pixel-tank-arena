@@ -20,7 +20,7 @@ function createTankEngine() {
   const WALL_T = 4;           // 墙体厚度
   const TICK_RATE = 30;       // 模拟频率
   const DT = 1 / TICK_RATE;
-  const MAX_TANKS = 40;      // 坦克数量上限（设置里可选 1v1 / 10 / 20 / 30 / 自定义）
+  const MAX_TANKS = 300;     // 引擎实际模拟上限（界面里的“上限”可以填任意值，但超过它的部分不会上场）
   const ZONE_BURN = 1.5;       // 熔岩：站在里面每满这么久扣 1 点生命
   const ZONE_COOL = 0.5;       // 熔岩热量：离开熔岩后按这个比例慢慢冷却（在边缘反复进出照样会烧起来）
   // 决胜时刻（淘汰赛 + 熔岩蔓延）：最后一圈熔岩涌入的瞬间，迷宫内部隔墙全部消失，回合不再受时限约束，
@@ -39,7 +39,7 @@ function createTankEngine() {
     bulletRadius: 1.5,
     bulletSpeed: 120,     // 子弹速度 px/s
     bulletLife: 9,        // 子弹最长存活秒数
-    bulletBounces: 2,     // 子弹可反弹次数（再一次撞墙则消失）
+    bulletBounces: 6,     // 子弹可反弹次数（再撞一次墙则消失）
     fireCooldown: 0.35,   // 射击间隔
     maxBullets: 3,        // 单辆坦克同时在场的子弹上限
     selfHitGrace: 0.25,   // 自己的子弹在这段时间内不会打到自己
@@ -460,7 +460,7 @@ function createTankEngine() {
   // ---------------------------------------------------------------- 对局
   function createMatch(cfg) {
     cfg = cfg || {};
-    const mode = cfg.mode === 'survival' ? 'survival' : 'arena';
+    const mode = cfg.mode === 'survival' ? 'survival' : cfg.mode === 'score' ? 'score' : 'arena';
     const sizeKey = MAP_SIZES[cfg.mapSize] ? cfg.mapSize : 'medium';
     const size = MAP_SIZES[sizeKey];
     const seed = typeof cfg.seed === 'number' ? cfg.seed >>> 0 : hashSeed(cfg.seed == null ? 'random' : cfg.seed);
@@ -474,12 +474,16 @@ function createTankEngine() {
         items: cfg.items !== false,
         lava: cfg.lava !== false,      // 熔岩蔓延：两种模式都可以开关
         lavaSpeed: clamp(num(cfg.lavaSpeed) || 1, 0.25, 4),   // 熔岩推进速度倍率（1 = 默认节奏）
+        // 无限积分：击杀 +1 分、活到最后 +1 分；soloHold 秒内场上仅剩 1 人才会结束本局
+        winBonus: mode === 'score' ? 1 : WIN_BONUS,
+        soloHold: 5,
+        scoreCap: clamp(Math.round(num(cfg.scoreCap)) || 0, 0, 999),   // 0 = 不设上限，一直打下去
         maze: cfg.maze || null,
       },
       mode, tick: 0, time: 0, over: false, endReason: null, result: null,
       round: 1, roundTime: 0, phase: 'playing', phaseTimer: 0,
       map: null, tanks: [], bullets: [], beams: [], items: [], events: [],
-      nextId: 1, itemTimer: 1.0, byId: {}, sudden: null,   // sudden 非 null 表示回合已进入决胜时刻
+      nextId: 1, itemTimer: 1.0, byId: {}, sudden: null, soloTimer: 0,   // sudden 非 null 表示回合已进入决胜时刻；soloTimer 记录“场上仅剩 1 人”的持续时间
       rng: makeRng(seed ^ 0x5bd1e995),
     };
     state.map = buildRoundMap(seed, size.cols, size.rows, 1, state.config.maze);
@@ -669,7 +673,7 @@ function createTankEngine() {
   function resetRound(state) {
     state.map = buildRoundMap(state.config.seed, state.config.cols, state.config.rows, state.round, state.config.maze);
     state.bullets = []; state.beams = []; state.items = []; state.itemTimer = 1.0;
-    state.roundTime = 0; state.phase = 'playing'; state.phaseTimer = 0; state.sudden = null;
+    state.roundTime = 0; state.phase = 'playing'; state.phaseTimer = 0; state.sudden = null; state.soloTimer = 0;
     setupZone(state);
     spawnAll(state);
   }
@@ -1096,7 +1100,7 @@ function createTankEngine() {
     return n;
   }
 
-  // 淘汰赛一回合结束：唯一幸存者 wins +1（每 1 次 +3 分，见 scoreOf）
+  // 淘汰赛一回合结束：唯一幸存者 wins +1（每 1 次 +1 分，见 scoreOf）
   function endRound(state) {
     const survivors = state.tanks.filter(t => t.alive);
     const winner = survivors.length === 1 ? survivors[0] : null;
@@ -1125,7 +1129,38 @@ function createTankEngine() {
       return;
     }
 
-    // 淘汰赛：阵亡不复活，每击毁一辆 +1 分，活到最后再 +3 分；只剩一人或时间到则本回合结束
+    // 无限积分：击杀 +1 分，阵亡不复活；场上仅剩 1 人并保持 soloHold 秒才结束本局，
+    // 结束后 2.5 秒自动开下一局（地图随回合号重新生成），有分数上限时到达即整场结束
+    if (state.mode === 'score') {
+      if (state.phase === 'over') return;
+      if (state.phase === 'playing') {
+        state.roundTime += DT;
+        if (state.sudden) {
+          const s = state.sudden;
+          s.left = Math.max(0, s.left - DT); s.nextDrain -= DT;
+          while (s.nextDrain <= 0 && state.phase === 'playing') { s.nextDrain += SUDDEN_DRAIN; drainSudden(state); }
+        }
+        if (countAlive(state) <= 1) {
+          state.soloTimer += DT;
+          if (state.soloTimer >= cfg.soloHold) endRound(state);
+        } else state.soloTimer = 0;
+      } else if (state.phase === 'roundEnd') {
+        state.phaseTimer -= DT;
+        if (state.phaseTimer <= 0) {
+          state.round++;
+          resetRound(state);
+          state.events.push({ type: 'roundStart', round: state.round });
+        }
+      }
+      if (cfg.scoreCap > 0) {
+        for (const t of state.tanks) {
+          if (scoreOf(state, t) >= cfg.scoreCap) { finish(state, 'score'); break; }
+        }
+      }
+      return;
+    }
+
+    // 淘汰赛：阵亡不复活，每击毁一辆 +1 分，活到最后再 +1 分；只剩一人或时间到则本回合结束
     if (state.phase === 'playing') {
       const s = state.sudden;
       if (s) {
@@ -1150,10 +1185,12 @@ function createTankEngine() {
     }
   }
 
-  // 得分：限时混战 = 击杀 - 阵亡；淘汰赛 = 击杀 + 3 × 活到最后的回合数
-  const WIN_BONUS = 3;
+  // 得分：限时混战 = 击杀 - 阵亡；淘汰赛 = 击杀 + 3 × 活到最后的回合数；无限积分 = 击杀 + 1 × 活到最后的局数
+  const WIN_BONUS = 1;
   function scoreOf(state, t) {
-    return state.mode === 'arena' ? t.kills - t.deaths : t.kills + WIN_BONUS * t.wins;
+    if (state.mode === 'arena') return t.kills - t.deaths;
+    const bonus = state.config && state.config.winBonus != null ? state.config.winBonus : WIN_BONUS;
+    return t.kills + bonus * t.wins;
   }
 
   function getStandings(state) {
@@ -1165,7 +1202,7 @@ function createTankEngine() {
     }));
     list.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
-      if (state.mode === 'survival' && b.wins !== a.wins) return b.wins - a.wins;
+      if (state.mode !== 'arena' && b.wins !== a.wins) return b.wins - a.wins;
       if (b.kills !== a.kills) return b.kills - a.kills;
       if (b.damageDealt !== a.damageDealt) return b.damageDealt - a.damageDealt;
       if (a.deaths !== b.deaths) return a.deaths - b.deaths;
@@ -1247,9 +1284,9 @@ function createTankEngine() {
 
   // ---------------------------------------------------------------- 导出
   return {
-    version: '1.1.0',
+    version: '1.2.0',
     CELL, WALL_T, TICK_RATE, DT, MAX_TANKS, PHYS, MAP_SIZES, ITEM_TYPES, WIN_BONUS, SUDDEN_TIME, SUDDEN_DRAIN,
-    createMatch, step, getView, getStandings, finish, buildMap, makeRng, hashSeed, deriveSeed, roundMapSeed, buildRoundMap, zoneNextIn, openWalls,
+    createMatch, step, getView, getStandings, get scoreOf() { return scoreOf; }, finish, buildMap, makeRng, hashSeed, deriveSeed, roundMapSeed, buildRoundMap, zoneNextIn, openWalls,
     helpers: { clamp, normAngle, angleDiff, resolveCircle, circleHitsWall, castRay, tracePath, lineOfSight, segPointDist, cellOpen, wallsNear, bfsDistances, openWalls },
   };
 }

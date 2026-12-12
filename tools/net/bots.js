@@ -38,11 +38,11 @@ function loadStrategyFile(file) {
     }
     if (!captured) throw new Error(file + ' 里没有 TankArena.builtin(...)');
     const m = captured.meta;
-    return { name: m.name || base, author: m.author || '', desc: m.desc || '', code: captured.code, file };
+    return { id: base, name: m.name || base, author: m.author || '', desc: m.desc || '', code: captured.code, file };
   }
   const nameMatch = source.match(/\/\/\s*@name\s*:?\s*(.+)/);
   const authorMatch = source.match(/\/\/\s*@author\s*:?\s*(.+)/);
-  return { name: nameMatch ? nameMatch[1].trim() : base, author: authorMatch ? authorMatch[1].trim() : '', desc: '', code: source, file };
+  return { id: base, name: nameMatch ? nameMatch[1].trim() : base, author: authorMatch ? authorMatch[1].trim() : '', desc: '', code: source, file };
 }
 
 // 读取 strategies/ 目录下的全部内置策略（服务器启动时加载一次）
