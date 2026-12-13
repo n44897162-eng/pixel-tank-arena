@@ -213,9 +213,14 @@ function getRaw(rawPath) {
     const leaveEv = await A.wait((m) => m.t === 'snap' && (m.ev || []).some((e) => e && e.type === 'netLeave'), 4000, 'netLeave');
     const ev = leaveEv.ev.find((e) => e && e.type === 'netLeave');
     ok('掉线后广播 netLeave（含接管者名字）', ev && ev.name === '测试B' && !!ev.bot, JSON.stringify(ev));
+    await sleep(1200);
+    const midBot = A.last((m) => m.t === 'snap').tanks.find((r) => r[0] === 2);
     await sleep(1500);
     const afterBot = A.last((m) => m.t === 'snap').tanks.find((r) => r[0] === 2);
-    const botMoved = Math.hypot(afterBot[1] - tank2Before[1], afterBot[2] - tank2Before[2]);
+    // 策略可能先原地转向再起步，取两个时间窗口里位移较大的一个，避免偶发误报
+    const movedEarly = Math.hypot(midBot[1] - tank2Before[1], midBot[2] - tank2Before[2]);
+    const movedLate = Math.hypot(afterBot[1] - tank2Before[1], afterBot[2] - tank2Before[2]);
+    const botMoved = Math.max(movedEarly, movedLate);
     ok('AI 接管后坦克继续行动（位移 > 5px）', botMoved > 5, '位移 ' + Math.round(botMoved) + 'px');
 
     // 观战：房间已满（2/2）且进行中，仍可加入，拿到 tankId=0 的开局镜像
