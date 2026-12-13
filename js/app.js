@@ -821,8 +821,10 @@ function onTick(me, world, api) {
     };
     box.innerHTML = Object.entries(engine.ITEM_TYPES).map(([type, v]) => {
       const dur = v.duration ? v.duration + 's' : '立即';
+      const sprite = sprites.items[type];
+      const icon = sprite && sprite.toDataURL ? sprite.toDataURL() : '';
       return `<div class="item-row" title="${esc(v.name)}：${esc(v.desc)}（${dur}）">` +
-        `<span class="item-ico" style="background:${v.color}" aria-hidden="true">${esc(v.name.charAt(0))}</span>` +
+        `<img class="item-ico" src="${icon}" alt="" width="12" height="12">` +
         `<span class="item-name">${esc(v.name)}</span>` +
         `<span class="item-dur">${dur}</span>` +
         `<span class="item-desc">${esc(brief[type] || v.desc)}</span></div>`;
