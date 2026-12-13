@@ -115,6 +115,7 @@ function onTick(me, world, api) {
     renderLibrary();
     buildCheatSheet();
     buildRules();
+    buildItemLegend();
 
     window.addEventListener('resize', () => renderer.resize());
     requestAnimationFrame(frame);
@@ -804,6 +805,28 @@ function onTick(me, world, api) {
       'node tools/simulate.js a.js b.js c.js --mode survival --rounds 10 --round-time 60 --no-lava\n' +
       'node tools/test-engine.js        # 引擎自检</pre>' +
       '<p>完整规则文档见项目根目录 <code>RULES.md</code>（可直接发给其他 AI）。</p>';
+  }
+
+  // 侧栏空间有限：每个道具一行短说明，完整效果仍以规则弹窗里的 desc 为准
+  function buildItemLegend() {
+    const box = $('itemLegend');
+    if (!box) return;
+    const brief = {
+      rapid: '射速提升，弹上限 6', spread: '每次射击 3 发扇形',
+      big: '更大、穿透坦克、反弹 4 次', laser: '瞬间命中的反弹光束',
+      homing: '自动拐向视野内敌人', shield: '抵挡一次伤害',
+      speed: '移速×1.55，转向×1.35', bounce: '子弹反弹 8 次，存活 12s',
+      ghost: '无视墙体直线飞 1.5s', cloak: '敌方策略看不见你',
+      repair: '恢复 2 点生命',
+    };
+    box.innerHTML = Object.entries(engine.ITEM_TYPES).map(([type, v]) => {
+      const dur = v.duration ? v.duration + 's' : '立即';
+      return `<div class="item-row" title="${esc(v.name)}：${esc(v.desc)}（${dur}）">` +
+        `<span class="item-ico" style="background:${v.color}" aria-hidden="true">${esc(v.name.charAt(0))}</span>` +
+        `<span class="item-name">${esc(v.name)}</span>` +
+        `<span class="item-dur">${dur}</span>` +
+        `<span class="item-desc">${esc(brief[type] || v.desc)}</span></div>`;
+    }).join('');
   }
 
   // ============================================================ 对战
