@@ -813,10 +813,10 @@ function onTick(me, world, api) {
     if (!box) return;
     const brief = {
       rapid: '射速提升，弹上限 6', spread: '每次射击 3 发扇形',
-      big: '更大、穿透坦克、反弹 4 次', laser: '瞬间命中的反弹光束',
+      big: '大弹穿透，反弹 4 次', laser: '瞬间命中的反弹光束',
       homing: '自动拐向视野内敌人', shield: '抵挡一次伤害',
-      speed: '移速×1.55，转向×1.35', bounce: '子弹反弹 8 次，存活 12s',
-      ghost: '无视墙体直线飞 1.5s', cloak: '敌方策略看不见你',
+      speed: '移速与转向大幅提升', bounce: '反弹 8 次，存活 12s',
+      ghost: '穿墙直飞 1.5s', cloak: '敌方策略看不见你',
       repair: '恢复 2 点生命',
     };
     box.innerHTML = Object.entries(engine.ITEM_TYPES).map(([type, v]) => {
@@ -825,8 +825,7 @@ function onTick(me, world, api) {
       const icon = sprite && sprite.toDataURL ? sprite.toDataURL() : '';
       return `<div class="item-row" title="${esc(v.name)}：${esc(v.desc)}（${dur}）">` +
         `<img class="item-ico" src="${icon}" alt="" width="12" height="12">` +
-        `<span class="item-name">${esc(v.name)}</span>` +
-        `<span class="item-dur">${dur}</span>` +
+        `<span class="item-head"><span class="item-name">${esc(v.name)}</span><span class="item-dur">${dur}</span></span>` +
         `<span class="item-desc">${esc(brief[type] || v.desc)}</span></div>`;
     }).join('');
   }
