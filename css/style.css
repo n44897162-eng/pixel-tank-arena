@@ -6,7 +6,7 @@
   --panel2: #20253d;
   --line: #333c5c;
   --text: #d8e6e0;
-  --dim: #8a94ad;
+  --dim: #9aa4bd;   /* 原 #8a94ad 在 --panel 上只有约 4.1:1，正文小字不达标；提亮到约 5.5:1 */
   --accent: #ffcd75;
   --accent2: #3fa7ff;
   --good: #38b764;
@@ -133,6 +133,7 @@ b { color: #fff; }
 .standings th { color: var(--dim); font-weight: normal; font-size: 11px; text-align: left; padding: 2px 4px; border-bottom: 1px solid var(--line); }
 .standings td { padding: 3px 4px; border-bottom: 1px solid rgba(51,60,92,0.4); font-family: var(--mono); font-size: 11px; }
 .standings tr.sel { background: #3a2c10; }
+.standings tr:focus-visible { outline: 2px solid var(--accent2); outline-offset: -2px; }
 .standings tr:hover { background: var(--panel2); cursor: pointer; }
 .standings .dot { display: inline-block; width: 8px; height: 8px; margin-right: 4px; }
 .standings .hpbar { display: inline-block; height: 5px; background: var(--good); vertical-align: middle; }
@@ -333,8 +334,8 @@ body.is-mobile .collapse-btn { margin-left: auto; }
 body.is-mobile h2 { display: flex; align-items: center; gap: 6px; }
 
 /* ---------- 对战：全屏画布 + 抽屉面板 ---------- */
-body.is-mobile #battleView { height: 100dvh; height: 100vh; padding-top: env(safe-area-inset-top); }
-body.is-mobile .battle-top { padding: 5px 8px; gap: 6px; flex-wrap: nowrap; }
+body.is-mobile #battleView { height: 100vh; height: 100dvh; padding-top: env(safe-area-inset-top); }
+body.is-mobile .battle-top { padding: 5px max(8px, env(safe-area-inset-right)) 5px max(8px, env(safe-area-inset-left)); gap: 6px; flex-wrap: nowrap; }
 body.is-mobile .battle-info { font-size: 11px; line-height: 1.35; text-align: left; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 body.is-mobile #humanHint, body.is-mobile #segSpeed, body.is-mobile #btnGiveUp { display: none !important; }
 body.is-mobile #btnPause { padding: 4px 8px; font-size: 11px; }
@@ -348,6 +349,8 @@ body.is-mobile .side {
   transform: translateY(calc(100% + 6px)); transition: transform .18s ease; will-change: transform;
 }
 body.is-mobile .side.open { transform: none; }
+/* 抽屉展开时把摇杆/开火键抬到抽屉之上：否则下半截控件被抽屉盖住，手指按到的其实是抽屉 */
+body.is-mobile.side-open .touch-controls { z-index: 46; }
 body.is-mobile .side .side-panel { display: none; }
 body.is-mobile .side[data-tab="standings"] #sideStandings { display: block; }
 body.is-mobile .side[data-tab="feed"] #sideFeed { display: block; }
@@ -453,3 +456,10 @@ body.is-mobile #btnNames { padding: 4px 7px; font-size: 11px; }
 #netRounds { width: 42px; }
 #netRoundTime { width: 52px; }
 .net-num.hidden { display: none; }
+
+/* 系统“减少动态效果”：关掉抽屉/提示条/按钮的位移动画（画布抖动在 render.js 里也单独关掉了） */
+@media (prefers-reduced-motion: reduce) {
+  body.is-mobile .side, .toast, #btnStart, .modal, .modal-box { transition: none !important; }
+  body.is-mobile .side { will-change: auto; }
+  #touchStick .stick-knob { will-change: auto; }
+}

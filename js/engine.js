@@ -407,6 +407,47 @@ function createTankEngine() {
     return best;
   }
 
+  // 子弹扫掠求交：与 castRay 相同的 slab 法，但墙体按子弹半径 r 膨胀（圆心不得进入），
+  // 且允许 t=0 的贴面命中。返回 { t, x, y, nx, ny } 或 null。
+  // 有了它子弹就不再“先穿进墙再被推出来”——4px 薄墙能真正挡住普通弹。
+  function castBullet(map, x, y, dx, dy, maxDist, r) {
+    let best = null;
+    const walls = map.walls;
+    const ex = x + dx * maxDist, ey = y + dy * maxDist;
+    const sx = Math.min(x, ex) - 1, bx = Math.max(x, ex) + 1;
+    const sy = Math.min(y, ey) - 1, by = Math.max(y, ey) + 1;
+    for (let i = 0; i < walls.length; i++) {
+      const w = walls[i];
+      const wx = w.x - r, wy = w.y - r, ww = w.w + 2 * r, wh = w.h + 2 * r;
+      if (bx < wx || sx > wx + ww || by < wy || sy > wy + wh) continue;   // 远离扫掠段的墙直接跳过
+      let tmin = 0, tmax = maxDist, nx = 0, ny = 0, ok = true;
+      if (Math.abs(dx) < 1e-12) {
+        if (x < wx || x > wx + ww) continue;
+      } else {
+        let t1 = (wx - x) / dx, t2 = (wx + ww - x) / dx, n = -1;
+        if (t1 > t2) { const s = t1; t1 = t2; t2 = s; n = 1; }
+        if (t1 >= tmin) { tmin = t1; nx = n; ny = 0; }   // t=0 也算：贴面出发的子弹要在当前位置反弹
+        if (t2 < tmax) tmax = t2;
+        if (tmin > tmax) ok = false;
+      }
+      if (ok) {
+        if (Math.abs(dy) < 1e-12) {
+          if (y < wy || y > wy + wh) ok = false;
+        } else {
+          let t1 = (wy - y) / dy, t2 = (wy + wh - y) / dy, n = -1;
+          if (t1 > t2) { const s = t1; t1 = t2; t2 = s; n = 1; }
+          if (t1 >= tmin) { tmin = t1; nx = 0; ny = n; }
+          if (t2 < tmax) tmax = t2;
+          if (tmin > tmax) ok = false;
+        }
+      }
+      // 圆心已在膨胀区内部（t1<0 且没有可记录的入射面）：不判定，交给 resolveCircle 兜底
+      if (!ok || (nx === 0 && ny === 0) || tmin < 0) continue;
+      if (!best || tmin < best.t) best = { t: tmin, x: x + dx * tmin, y: y + dy * tmin, nx, ny };
+    }
+    return best;
+  }
+
   // 预测一颗子弹的完整弹道（含反弹）。返回 { points, length, contacts, ended }
   function tracePath(map, x, y, angle, maxBounces, maxDist, throughWalls) {
     const pts = [{ x, y }];
@@ -469,7 +510,7 @@ function createTankEngine() {
       config: {
         seed, mapSize: sizeKey, cols: size.cols, rows: size.rows, mode,
         duration: clamp(num(cfg.duration) || 180, 10, 3600),
-        rounds: clamp(Math.round(num(cfg.rounds)) || 5, 1, 50),
+        rounds: mode === 'arena' ? 1 : clamp(Math.round(num(cfg.rounds)) || 5, 1, 50),
         roundTime: clamp(num(cfg.roundTime) || 60, 10, 3600),
         items: cfg.items !== false,
         lava: cfg.lava !== false,      // 熔岩蔓延：两种模式都可以开关
@@ -548,10 +589,11 @@ function createTankEngine() {
     return state.mode === 'arena' ? state.time : state.roundTime;
   }
 
-  // 距离下一圈熔岩涌入还有多少秒（没有熔岩圈、或已经收完时为 null）
+  // 距离下一圈熔岩涌入还有多少秒（没有熔岩圈、已经收完、或不在交战中时为 null）
+  // roundEnd 的 2.5 秒等待里熔岩不会继续收，返回 null 比返回一个基于旧时钟的假数值更诚实
   function zoneNextIn(state) {
     const z = state.zone;
-    if (!z || z.level >= z.maxLevel) return null;
+    if (!z || z.level >= z.maxLevel || state.phase !== 'playing') return null;
     const now = zoneClock(state);
     return now >= z.startAt ? z.interval - z.timer : z.startAt - now;
   }
@@ -764,21 +806,40 @@ function createTankEngine() {
 
   function separateTanks(state) {
     const tanks = state.tanks, min = PHYS.tankRadius * 2;
-    for (let i = 0; i < tanks.length; i++) {
-      const a = tanks[i];
-      if (!a.alive) continue;
-      for (let j = i + 1; j < tanks.length; j++) {
-        const b = tanks[j];
-        if (!b.alive) continue;
-        const dx = b.x - a.x, dy = b.y - a.y, d2 = dx * dx + dy * dy;
-        if (d2 >= min * min) continue;
-        let d = Math.sqrt(d2), nx = 1, ny = 0;
-        if (d > 1e-6) { nx = dx / d; ny = dy / d; } else { d = 0; }
-        const push = (min - d) / 2 + 0.01;
-        a.x -= nx * push; a.y -= ny * push; b.x += nx * push; b.y += ny * push;
-        const ra = resolveCircle(state.map, a.x, a.y, PHYS.tankRadius); a.x = ra.x; a.y = ra.y;
-        const rb = resolveCircle(state.map, b.x, b.y, PHYS.tankRadius); b.x = rb.x; b.y = rb.y;
+    // 迭代分离：只推一轮时，后处理的坦克会再次挤动先前处理过的坦克，拥挤时留下明显重叠。
+    // 最多 4 轮，全部配对间距达标或位移收敛即提前结束；每轮之后重新处理墙约束。
+    for (let iter = 0; iter < 4; iter++) {
+      let moved = false, overlaps = 0;
+      for (let i = 0; i < tanks.length; i++) {
+        const a = tanks[i];
+        if (!a.alive) continue;
+        for (let j = i + 1; j < tanks.length; j++) {
+          const b = tanks[j];
+          if (!b.alive) continue;
+          const dx = b.x - a.x, dy = b.y - a.y, d2 = dx * dx + dy * dy;
+          if (d2 >= min * min) continue;
+          overlaps++;
+          let d = Math.sqrt(d2), nx = 1, ny = 0;
+          if (d > 1e-6) { nx = dx / d; ny = dy / d; } else {
+            // 完全重合：水平方向推不开（每轮只 -0.01 的增量永远追不上 14px），
+            // 用按编号确定的斜向法线，4 辆车能在几轮内散开且结果可复现
+            d = 0;
+            const ang = ((a.id * 2.399963 + b.id * 1.732051) % (Math.PI * 2));
+            nx = Math.cos(ang); ny = Math.sin(ang);
+          }
+          const push = (min - d) / 2 + 0.01;
+          a.x -= nx * push; a.y -= ny * push; b.x += nx * push; b.y += ny * push;
+          moved = true;
+        }
       }
+      if (!moved) break;
+      for (const t of tanks) {
+        if (!t.alive) continue;
+        const r = resolveCircle(state.map, t.x, t.y, PHYS.tankRadius);
+        if (r.hit) t.blocked = true;
+        t.x = r.x; t.y = r.y;
+      }
+      if (!overlaps) break;
     }
   }
 
@@ -880,25 +941,54 @@ function createTankEngine() {
       }
       if (b.kind === 'missile') steerMissile(state, b);
       const ox = b.x, oy = b.y;
-      const vx = Math.cos(b.angle), vy = Math.sin(b.angle);
+      let vx = Math.cos(b.angle), vy = Math.sin(b.angle);   // 反弹时方向会变，扫掠循环内更新
       let nx = b.x + vx * b.speed * DT, ny = b.y + vy * b.speed * DT;
       let dead = false;
       if (b.ghost) {
         if (nx < -b.r || ny < -b.r || nx > map.width + b.r || ny > map.height + b.r) dead = true;
       } else {
-        const c = resolveCircle(map, nx, ny, b.r);
-        if (c.hit) {
+        // 扫掠碰撞：求本 tick 内与（按半径膨胀的）墙体最早的接触点，在接触点反射后
+        // 用剩余位移继续走。墙厚只有 4px，旧实现“先移动再推出”会被最短出口推到墙背面，
+        // 造成隔墙伤害；扫掠后子弹永远停在入射面一侧。
+        // 若子弹圆心已经在墙里（爆炸/拆墙瞬间的极端情况），先推出再扫掠：
+        // 否则 castBullet 跳过它、子弹会直接穿过整面墙，扫掠后的兜底也看不到它。
+        if (circleHitsWall(map, b.x, b.y, b.r)) {
+          const res = resolveCircle(map, b.x, b.y, b.r);
+          b.x = res.x; b.y = res.y;
+        }
+        let remain = b.speed * DT;
+        let guard = 0;
+        while (remain > 0.001 && !dead && guard++ < 4) {
+          const c = castBullet(map, b.x, b.y, vx, vy, remain, b.r);
+          if (!c) { b.x += vx * remain; b.y += vy * remain; remain = 0; break; }
+          b.x = c.x; b.y = c.y;
+          remain -= c.t;
           b.bounces++;
           if (b.bounces > b.maxBounces) {
             dead = true;
-            state.events.push({ type: 'poof', x: nx, y: ny });
-          } else {
-            const dot = vx * c.nx + vy * c.ny;
-            b.angle = Math.atan2(vy - 2 * dot * c.ny, vx - 2 * dot * c.nx);
-            nx = c.x + c.nx * 0.01; ny = c.y + c.ny * 0.01;
-            state.events.push({ type: 'bounce', x: c.x, y: c.y });
+            state.events.push({ type: 'poof', x: c.x, y: c.y });
+            break;
+          }
+          const dot = vx * c.nx + vy * c.ny;
+          b.angle = Math.atan2(vy - 2 * dot * c.ny, vx - 2 * dot * c.nx);
+          state.events.push({ type: 'bounce', x: c.x, y: c.y });
+          // 反射后更新方向；起点贴墙会让下一次求交立即命中同一面墙：沿法线退开一点点
+          vx = Math.cos(b.angle); vy = Math.sin(b.angle);
+          b.x = c.x + c.nx * 0.02; b.y = c.y + c.ny * 0.02;
+        }
+        // 兜底：极端情况（如炮口被墙盖住、出生在膨胀区内）退回推出逻辑，保证圆不嵌墙
+        if (!dead && circleHitsWall(map, b.x, b.y, b.r)) {
+          const res = resolveCircle(map, b.x, b.y, b.r);
+          b.x = res.x; b.y = res.y;
+          if (res.hit) {
+            b.bounces++;
+            if (b.bounces > b.maxBounces) {
+              dead = true;
+              state.events.push({ type: 'poof', x: b.x, y: b.y });
+            }
           }
         }
+        nx = b.x; ny = b.y;   // 命中检测段使用扫掠后的真实位置
       }
       if (dead) { state.bullets.splice(i, 1); continue; }
       b.x = nx; b.y = ny;
@@ -987,18 +1077,21 @@ function createTankEngine() {
 
   function spawnItem(state) {
     const map = state.map, rng = state.rng;
-    for (let attempt = 0; attempt < 60; attempt++) {
+    for (let attempt = 0; attempt < 120; attempt++) {
       const cx = (rng() * map.cols) | 0, cy = (rng() * map.rows) | 0;
       if (inZone(state, cx * CELL + CELL / 2, cy * CELL + CELL / 2)) continue;   // 熔岩里不刷道具
+      // 前 40 次要求远离任何坦克（3.5 格）；之后放宽到 1 格，绝不允许直接刷在坦克脚下被白捡。
+      // 最后 20 次只保证不在熔岩/不与已有道具重叠：小图挤上百辆坦克时，否则这一轮会完全不刷道具。
+      const needFar = CELL * (attempt < 40 ? 3.5 : attempt < 100 ? 1 : 0);
       let ok = true;
       for (const it of state.items) if (it.cx === cx && it.cy === cy) { ok = false; break; }
       if (!ok) continue;
       for (const t of state.tanks) {
         if (!t.alive) continue;
         const dx = t.x - (cx * CELL + CELL / 2), dy = t.y - (cy * CELL + CELL / 2);
-        if (dx * dx + dy * dy < (CELL * 3.5) * (CELL * 3.5)) { ok = false; break; }
+        if (dx * dx + dy * dy < needFar * needFar) { ok = false; break; }
       }
-      if (!ok && attempt < 40) continue;
+      if (!ok) continue;
       let roll = rng() * ITEM_TOTAL_WEIGHT, type = ITEM_KEYS[0];
       for (const k of ITEM_KEYS) { roll -= ITEM_TYPES[k].weight; if (roll <= 0) { type = k; break; } }
       const it = { id: state.nextId++, type, cx, cy, x: cx * CELL + CELL / 2, y: cy * CELL + CELL / 2, ttl: 25, maxTtl: 25 };
@@ -1049,8 +1142,8 @@ function createTankEngine() {
         const it = state.items[i];
         if (inZone(state, it.x, it.y)) { state.events.push({ type: 'poof', x: it.x, y: it.y }); state.items.splice(i, 1); }
       }
-      // 淘汰赛：熔岩收完，进入决胜时刻
-      if (state.mode === 'survival' && z.level >= z.maxLevel) startSuddenDeath(state);
+      // 淘汰赛 / 无限积分：熔岩收完，进入决胜时刻（限时混战不拆墙——那里靠复活和击杀计分）
+      if (state.mode !== 'arena' && z.level >= z.maxLevel) startSuddenDeath(state);
     }
   }
 
@@ -1061,9 +1154,6 @@ function createTankEngine() {
     state.events.push({ type: 'wallsOpen' });
   }
 
-  // 决胜时刻掉血：所有存活坦克各失去 1 点生命（护盾和出生保护都挡不住）。
-  // 逐辆结算，场上只剩一人时立即停手。如果这一次会把场上所有人一起淘汰（大家都只剩 1 点生命），
-  // 那就谁也不淘汰、全部保留 1 点生命 —— 否则胜负会由坦克编号决定，而不是由战斗决定
   // 决胜时刻掉血：所有存活坦克各失去 1 点生命（护盾和出生保护都挡不住）。
   // - 正常情况：逐辆结算，场上只剩一人时立刻停手；
   // - 破局：如果所有人都会在这一轮一起耗尽生命（大家都只剩 1 点），
@@ -1185,7 +1275,7 @@ function createTankEngine() {
     }
   }
 
-  // 得分：限时混战 = 击杀 - 阵亡；淘汰赛 = 击杀 + 3 × 活到最后的回合数；无限积分 = 击杀 + 1 × 活到最后的局数
+  // 得分：限时混战 = 击杀 - 阵亡；淘汰赛 / 无限积分 = 击杀 + WIN_BONUS × 活到最后（回合/局）次数
   const WIN_BONUS = 1;
   function scoreOf(state, t) {
     if (state.mode === 'arena') return t.kills - t.deaths;
@@ -1216,7 +1306,8 @@ function createTankEngine() {
     state.over = true;
     state.endReason = reason;
     state.phase = 'over';
-    state.result = { reason, standings: getStandings(state), winnerId: getStandings(state)[0] ? getStandings(state)[0].id : null, tick: state.tick, time: state.time };
+    const standings = getStandings(state);   // 只排一次序：以前这里调用两次 getStandings
+    state.result = { reason, standings, winnerId: standings[0] ? standings[0].id : null, tick: state.tick, time: state.time };
     state.events.push({ type: 'matchEnd', reason });
   }
 
@@ -1241,7 +1332,7 @@ function createTankEngine() {
       r: b.r, kind: b.big ? 'big' : b.kind, ghost: b.ghost, bounces: b.maxBounces - b.bounces, age: b.age, life: b.life,
     }));
     const items = state.items.map(it => ({ type: it.type, x: it.x, y: it.y, cx: it.cx, cy: it.cy, ttl: it.ttl }));
-    const beams = state.beams.map(bm => ({ owner: bm.owner, points: bm.points, ttl: bm.ttl }));
+    const beams = state.beams.map(bm => ({ owner: bm.owner, color: bm.color, points: bm.points, ttl: bm.ttl, maxTtl: bm.maxTtl }));
     const boost = !!t.effects.speed;
     const z = state.zone;
     return {
@@ -1253,9 +1344,9 @@ function createTankEngine() {
         shield: !!t.effects.shield, cloaked: !!t.effects.cloak, protected: t.protect > 0,
         speed: PHYS.tankSpeed * (boost ? 1.55 : 1), turnSpeed: PHYS.turnSpeed * (boost ? 1.35 : 1),
         move: t.move, turn: t.turn, blocked: t.blocked, inLava: inZone(state, t.x, t.y),
-        // 罚站计时：idle 为原地不动的秒数；idleLeft > 0 表示再过这么多秒开始掉血；
+        // 罚站计时：idle 为原地不动的秒数；idleLeft 是距第一次掉血还有多少秒（满 8 秒开始累计，2 秒后见血）；
         // (anchorX, anchorY) 是判定“原地”的锚点，离开它 api.physics.idleRadius 像素才算动过
-        idle: t.idle, idleLeft: Math.max(0, PHYS.idleBurn - t.idle), anchorX: t.ax, anchorY: t.ay,
+        idle: t.idle, idleLeft: Math.max(0, PHYS.idleBurn + PHYS.idlePeriod - t.idle), anchorX: t.ax, anchorY: t.ay,
         kills: t.kills, deaths: t.deaths, score: scoreOf(state, t),
       },
       world: {
@@ -1278,7 +1369,11 @@ function createTankEngine() {
         } : null,
       },
       enemies, bullets, items, beams,
-      standings: state.tanks.map(o => ({ id: o.id, name: o.name, author: o.author, kills: o.kills, deaths: o.deaths, score: scoreOf(state, o), hp: o.hp, alive: o.alive })),
+      // 隐身敌人的血量不能通过排行榜泄露（否则“隐身”形同虚设）：只打码 hp，战绩（含 alive）仍公开
+      standings: state.tanks.map(o => ({
+        id: o.id, name: o.name, author: o.author, kills: o.kills, deaths: o.deaths, score: scoreOf(state, o),
+        hp: (o === t || !o.effects.cloak) ? o.hp : null, alive: o.alive,
+      })),
     };
   }
 
@@ -1287,7 +1382,7 @@ function createTankEngine() {
     version: '1.2.0',
     CELL, WALL_T, TICK_RATE, DT, MAX_TANKS, PHYS, MAP_SIZES, ITEM_TYPES, WIN_BONUS, SUDDEN_TIME, SUDDEN_DRAIN,
     createMatch, step, getView, getStandings, get scoreOf() { return scoreOf; }, finish, buildMap, makeRng, hashSeed, deriveSeed, roundMapSeed, buildRoundMap, zoneNextIn, openWalls,
-    helpers: { clamp, normAngle, angleDiff, resolveCircle, circleHitsWall, castRay, tracePath, lineOfSight, segPointDist, cellOpen, wallsNear, bfsDistances, openWalls },
+    helpers: { clamp, normAngle, angleDiff, resolveCircle, circleHitsWall, castRay, castBullet, tracePath, lineOfSight, segPointDist, cellOpen, wallsNear, bfsDistances, openWalls },
   };
 }
 

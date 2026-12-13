@@ -86,15 +86,28 @@ function createTankRuntime() {
   }
 
   // ------------------------------------------------------------ 上下文
+  // 策略拿到的物理常量与墙体数组必须是副本：服务端 bots.js 直接传引擎的 PHYS 与 map 进来，
+  // 原样暴露的话策略写 api.physics.tankSpeed 或 api.map.walls[i].x 会改到引擎（所有坦克一起变）。
+  // 浏览器 Worker 里本来就是副本，但主线程降级模式同样会受影响，所以统一在这里拷贝。
+  function clonePhysics(P) {
+    const out = {};
+    for (const k in P) if (Object.prototype.hasOwnProperty.call(P, k)) out[k] = P[k];
+    return Object.freeze(out);
+  }
+  function cloneWalls(walls) {
+    const out = new Array(walls.length);
+    for (let i = 0; i < walls.length; i++) { const w = walls[i]; out[i] = { x: w.x, y: w.y, w: w.w, h: w.h }; }
+    return Object.freeze(out);
+  }
   function createContext(opts) {
     const map = opts.map;
     const ctx = {
       map,
-      physics: opts.physics,
+      physics: clonePhysics(opts.physics),
       helpers: opts.helpers,
       dt: opts.dt || 1 / 30,
       debugOn: !!opts.debug,
-      mapPublic: { cols: map.cols, rows: map.rows, cellSize: map.cellSize, wallThickness: map.wallThickness, width: map.width, height: map.height, walls: map.walls },
+      mapPublic: { cols: map.cols, rows: map.rows, cellSize: map.cellSize, wallThickness: map.wallThickness, width: map.width, height: map.height, walls: cloneWalls(map.walls) },
       rng: mulberry(opts.seed || 1),
       me: null, world: null,
       debug: [], logs: [], logsThisTick: 0,
@@ -145,7 +158,11 @@ function createTankRuntime() {
     if (wallsOpen !== ctx.wallsOpen) {
       ctx.wallsOpen = wallsOpen;
       if (wallsOpen) {
+        // 服务端 bot 的 ctx.map 就是引擎地图：引擎自己已经拆过墙了，不能再拆一次（也不能就地改）
         if (ENGINE && !ctx.map.open) ENGINE.openWalls(ctx.map);
+        // 策略看到的 api.map.walls 是副本，必须同步成“只剩边界墙”，否则决胜时刻还在绕不存在的隔墙
+        ctx.mapPublic.walls = cloneWalls(ctx.map.walls);
+        ctx.mapPublic.open = !!ctx.map.open;
         ctx.fields.clear(); ctx.fieldOrder.length = 0;
         ctx.goWp = null; ctx.driveMode = 'forward';
       }
@@ -173,12 +190,25 @@ function createTankRuntime() {
   function setMap(ctx, map) {
     ctx.goWp = null;
     // 原地更新旧地图对象而不是换一个新对象：createApi 里缓存了地图引用，
-    // 换对象的话 canMove / lineOfSight / raycast / simulate 会一直按上一回合的旧迷宫计算
-    if (ctx.map && ctx.map !== map) Object.assign(ctx.map, map);
+    // 换对象的话 canMove / lineOfSight / raycast / simulate 会一直按上一回合的旧迷宫计算。
+    // 注意：服务端 bot 直接把引擎的 map 传进来（两者同一个对象）。此时不能 Object.assign——
+    // 那会把引擎地图上的 v/h/walls 指向新对象，而同一回合里引擎还要继续按旧数组跑。
+    // 所以：同一个对象就什么都不动；不同对象才把内容拷进去（并让 walls/v/h 换成本次的新数组）。
+    if (ctx.map && ctx.map !== map) {
+      // 浅拷贝会共享数组引用：必须显示地把 walls/v/h/buckets 换成本次的新数组，
+      // 否则 api.canMove 读的 v/h 还是上一回合的（新回合出生点、寻路全错）。
+      Object.assign(ctx.map, map);
+      ctx.map.walls = map.walls;
+      ctx.map.v = map.v;
+      ctx.map.h = map.h;
+      ctx.map.buckets = map.buckets;
+      ctx.map.open = !!map.open;
+    }
     ctx.map = ctx.map || map;
     const pub = ctx.mapPublic;
     pub.cols = map.cols; pub.rows = map.rows; pub.cellSize = map.cellSize; pub.wallThickness = map.wallThickness;
-    pub.width = map.width; pub.height = map.height; pub.walls = map.walls;
+    pub.width = map.width; pub.height = map.height; pub.walls = cloneWalls(map.walls);
+    pub.open = !!map.open;
     ctx.fields.clear(); ctx.fieldOrder.length = 0;
     ctx.stuck = 0; ctx.lastPos = null; ctx.zone = null; ctx.zoneTarget = null; ctx.zoneUrgent = null;
     ctx.wallsOpen = !!map.open;

@@ -8,7 +8,16 @@
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const LS = {
     get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
-    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 忽略 */ } },
+    set(k, v) {
+      try { localStorage.setItem(k, JSON.stringify(v)); return true; }
+      catch (e) { LS.warnOnce(); return false; }   // 配额满/隐私模式：调用方要能感知失败
+    },
+    _warned: false,
+    warnOnce() {
+      if (LS._warned) return;
+      LS._warned = true;
+      setTimeout(() => toast('⚠ 浏览器本地存储不可用（配额满或隐私模式）：策略和设置本次不会保存', 'err'), 300);
+    },
   };
 
   // ---------------------------------------------------------- 全局实例
@@ -17,6 +26,8 @@
   const sprites = createTankSprites();
   const renderer = createTankRenderer({ canvas: $('gameCanvas'), sprites, engine });
   TankBrains.setEngine(engine);
+  // compileAsync 由 brains.js 提供，挂在 TankBrains 上（runtime 实例彼此独立，不能靠实例属性传递）
+  R.compileAsync = TankBrains.compileAsync;
 
   const App = {
     builtins: [],       // {id, name, author, desc, code}
@@ -24,7 +35,8 @@
     settings: null,
     roster: [],
     battle: null,
-    editor: { id: null },
+    editor: { id: null, token: 0 },   // token：每次保存自增，用来丢弃“编译期间用户已改主意”的过期结果
+    importing: false,                 // 导入进行中（防连续选文件导致同一策略被 push 两次）
     hudTimer: 0,
     pointer: { cx: 0, cy: 0, inside: false, down: false },   // 人机对战：鼠标输入（客户区坐标 + 左键状态）
   };
@@ -111,7 +123,11 @@ function onTick(me, world, api) {
   function allStrategies() { return App.builtins.concat(App.customs); }
   function findStrategy(id) { return allStrategies().find((s) => s.id === id) || null; }
   function paletteColor(i) { return sprites.PALETTE[((i % 20) + 20) % 20].main; }
-  function saveCustoms() { LS.set('pta.customs.v1', App.customs); }
+  function saveCustoms() {
+    const okSave = LS.set('pta.customs.v1', App.customs);
+    if (!okSave) toast('⚠ 本地存储写入失败：策略只在当前页面有效，刷新后会丢失', 'err');
+    return okSave;
+  }
   function saveSettings() { LS.set('pta.settings.v1', App.settings); }
   function saveRoster() { LS.set('pta.roster.v1', App.roster); }
 
@@ -172,7 +188,8 @@ function onTick(me, world, api) {
     $('btnDemo').addEventListener('click', () => {
       App.settings.mode = 'arena';
       App.roster = ['b:猎手', 'b:疯狗', 'b:狙击手', 'b:哨兵', 'b:新兵', 'random'];
-      App.settings.tankCount = 6; syncRosterLength();
+      App.settings.tankCount = setTankCount(6, App.settings.tankCap);   // 走统一夹取，不越过用户设置的上限
+      syncRosterLength();
       saveRoster(); saveSettings();
       renderSettings(); renderRoster();
       startBattle();
@@ -188,8 +205,13 @@ function onTick(me, world, api) {
   }
 
   function isHuman() { return App.settings.mode === 'human'; }
-  // 编队占几个格子：人机对战里第一个位置固定是真人
-  function slotsNeeded() { return Math.max(1, App.settings.tankCount - (isHuman() ? 1 : 0)); }
+  // 编队占几个格子：人机对战里第一个位置固定是真人。
+  // 上限按 MAX_TANKS 夹住（真人也算一辆）：超过时 engine.createMatch 会截断坦克，
+  // 而 brains 是按完整 cfgs 建的，两边下标一旦错位，策略就会套到别的坦克身上。
+  function slotsNeeded() {
+    const total = Math.max(2, Math.min(engine.MAX_TANKS, App.settings.tankCount));
+    return Math.max(1, total - (isHuman() ? 1 : 0));
+  }
 
   // 大厅复选框与局内按钮共用同一个开关
   function applyShowNamesUI() {
@@ -368,37 +390,48 @@ function onTick(me, world, api) {
   // ============================================================ 大厅：策略库
   function bindLibraryButtons() {
     $('btnNew').addEventListener('click', () => openEditor(null));
-    $('btnImport').addEventListener('click', () => $('fileImport').click());
+    $('btnImport').addEventListener('click', () => { if (!App.importing) $('fileImport').click(); });
     $('fileImport').addEventListener('change', async (e) => {
       const file = e.target.files[0];
       e.target.value = '';
       if (!file) return;
+      // 一次只导入一个文件：连续选两个文件会让两条异步流程交错，同一策略被 push 两次
+      if (App.importing) { toast('上一个导入还没完成，请稍候', 'warn'); return; }
+      App.importing = true;
+      if ($('btnImport')) $('btnImport').disabled = true;
       try {
         const text = await file.text();
         if (file.name.endsWith('.json')) {
           const data = JSON.parse(text);
           const list = Array.isArray(data) ? data : (data.customs || [data]);
-          let n = 0;
+          const imports = [];
           for (const item of list) {
             if (!item || typeof item.code !== 'string' || !item.name) continue;
-            const chk = R.compile(item.code);
+            const chk = await R.compileAsync(item.code);
             if (!chk.ok) throw new Error(`「${item.name}」编译失败：${chk.error}`);
-            App.customs.push({ id: newId(), name: item.name, author: item.author || '', desc: item.desc || '', code: item.code, updatedAt: Date.now() });
-            n++;
+            imports.push({ id: newId(), name: item.name, author: item.author || '', desc: item.desc || '', code: item.code, updatedAt: Date.now() });
           }
-          if (!n) throw new Error('JSON 中没有可导入的策略');
-          saveCustoms(); renderLibrary(); renderRoster();
-          toast(`成功导入 ${n} 个策略`, 'ok');
+          if (!imports.length) throw new Error('JSON 中没有可导入的策略');
+          // 原子提交：全部编译通过才入库，避免“前几项进了、后面失败”留下半个导入
+          App.customs.push(...imports);
+          if (!saveCustoms()) throw new Error('策略已加入本局，但本地存储写入失败（刷新后会丢失）');
+          renderLibrary(); renderRoster();
+          toast(`成功导入 ${imports.length} 个策略`, 'ok');
         } else {
-          const s = parseStrategyText(text, file.name.replace(/\.\w+$/, ''));
-          const chk = R.compile(s.code);
+          const s = await parseStrategyText(text, file.name.replace(/\.\w+$/, ''));
+          const chk = await R.compileAsync(s.code);
           if (!chk.ok) throw new Error('编译失败：' + chk.error);
           App.customs.push(Object.assign({ id: newId(), updatedAt: Date.now() }, s));
-          saveCustoms(); renderLibrary(); renderRoster();
+          if (!saveCustoms()) throw new Error('策略已加入本局，但本地存储写入失败（刷新后会丢失）');
+          renderLibrary(); renderRoster();
           toast(`已导入策略「${s.name}」`, 'ok');
         }
       } catch (err) {
+        renderLibrary(); renderRoster();   // 失败时按 App.customs 的真实状态重绘（原子导入下它没有半成品）
         toast('导入失败：' + err.message, 'err');
+      } finally {
+        App.importing = false;
+        if ($('btnImport')) $('btnImport').disabled = false;
       }
     });
     $('btnExportAll').addEventListener('click', () => {
@@ -411,21 +444,20 @@ function onTick(me, world, api) {
 
   function parseStrategyText(text, fallbackName) {
     if (/TankArena\s*\.\s*(builtin|register)\s*\(/.test(text)) {
-      let captured = null;
-      const collector = {
-        builtin(m, f) { captured = { meta: m || {}, code: R.fnBody(f) }; },
-        register(m, f) { captured = { meta: m || {}, code: R.fnBody(f) }; },
-      };
-      try {
-        new Function('TankArena', 'module', 'exports', 'require', 'window', 'global', 'document',
-          '"use strict";\n' + text)(collector, undefined, undefined, undefined, undefined, undefined);
-      } catch (e) { throw new Error('文件执行失败：' + e.message); }
-      if (!captured) throw new Error('文件中没有 TankArena.builtin(...) 调用');
-      return { name: captured.meta.name || fallbackName, author: captured.meta.author || '', desc: captured.meta.desc || '', code: captured.code };
+      // 注册式文件需要“执行”才能取出策略函数体——绝不能在主线程跑（第三方文件可能死循环或乱动页面）。
+      // 用策略检查 Worker（独立线程 + 硬超时）执行，拿回干净的花括号内代码。
+      if (!TankBrains.createCheck) throw new Error('当前浏览器不支持在后台检查策略，无法导入该文件');
+      const chk = TankBrains.createCheck();
+      // 用完即弃：不 terminate 的话每个导入文件都会留下一个空转的 Worker
+      return chk.runBuiltin(text).then((r) => {
+        if (!r.ok) throw new Error('文件执行失败：' + r.error);
+        const m = r.meta || {};
+        return { name: m.name || fallbackName, author: m.author || '', desc: m.desc || '', code: r.code };
+      }).finally(() => chk.dispose());
     }
     const name = (text.match(/\/\/\s*@name\s*:?\s*(.+)/) || [])[1];
     const author = (text.match(/\/\/\s*@author\s*:?\s*(.+)/) || [])[1];
-    return { name: name ? name.trim() : fallbackName, author: author ? author.trim() : '', desc: '', code: text };
+    return Promise.resolve({ name: name ? name.trim() : fallbackName, author: author ? author.trim() : '', desc: '', code: text });
   }
 
   function download(filename, content, type) {
@@ -489,7 +521,9 @@ function onTick(me, world, api) {
         mkBtn('⚔ 编队', 'primary', () => {
           const slot = App.roster.indexOf('random');
           if (slot >= 0) App.roster[slot] = s.id;
-          else if (App.roster.length < engine.MAX_TANKS) { App.settings.tankCount++; App.roster.push(s.id); }
+          else if (App.roster.length < setTankCount(App.settings.tankCount, App.settings.tankCap)) {
+            App.settings.tankCount++; App.roster.push(s.id);
+          }
           else App.roster[0] = s.id;
           saveRoster(); saveSettings(); renderRoster(); renderSettings();
         });
@@ -522,8 +556,8 @@ function onTick(me, world, api) {
   // ============================================================ 编辑器
   function bindEditor() {
     $('btnEditorClose').addEventListener('click', closeEditor);
-    $('btnCheck').addEventListener('click', () => {
-      const res = checkEditorCode();
+    $('btnCheck').addEventListener('click', async () => {
+      const res = await checkEditorCode();
       showEditorMsg(res.ok ? '✓ 语法检查通过' : '✕ ' + res.error, res.ok);
     });
     $('btnEditorSave').addEventListener('click', saveEditor);
@@ -554,27 +588,39 @@ function onTick(me, world, api) {
 
   function checkEditorCode() {
     const code = $('editCode').value;
-    if (!code.trim()) return { ok: false, error: '代码不能为空' };
-    return R.compile(code);
+    if (!code.trim()) return Promise.resolve({ ok: false, error: '代码不能为空' });
+    return R.compileAsync(code);   // 检查在 Worker 里跑：顶层死循环只会超时，不会冻住页面
   }
 
-  function saveEditor() {
+  async function saveEditor() {
     const name = $('editName').value.trim();
     if (!name) { showEditorMsg('✕ 请填写策略名称'); return; }
-    const chk = checkEditorCode();
-    if (!chk.ok) { showEditorMsg('✕ 编译失败：' + chk.error); return; }
+    // 快照表单与“这是哪一条策略”：编译要等 Worker，期间用户可能关窗、切到别的策略、或再点一次保存
+    const editId = App.editor.id;
     const data = {
       name, author: $('editAuthor').value.trim(), desc: $('editDesc').value.trim(),
       code: $('editCode').value, updatedAt: Date.now(),
     };
-    if (App.editor.id) {
-      const s = App.customs.find((c) => c.id === App.editor.id);
+    const token = App.editor.token = (App.editor.token || 0) + 1;
+    $('btnEditorSave').disabled = true;
+    let chk;
+    try {
+      chk = await checkEditorCode();
+    } finally {
+      $('btnEditorSave').disabled = false;
+    }
+    // 期间又发起了新的保存/换了编辑对象/关掉了窗口：这次的结果作废，避免把 A 的内容写到 B 上
+    if (token !== App.editor.token || editId !== App.editor.id || $('editorModal').classList.contains('hidden')) return;
+    if (!chk || !chk.ok) { showEditorMsg('✕ 编译失败：' + ((chk && chk.error) || '未知错误')); return; }
+    if (editId) {
+      const s = App.customs.find((c) => c.id === editId);
       if (s) Object.assign(s, data);
-      else App.customs.push(Object.assign({ id: App.editor.id }, data));
+      else App.customs.push(Object.assign({ id: editId }, data));
     } else {
       App.customs.push(Object.assign({ id: newId() }, data));
     }
-    saveCustoms(); renderLibrary(); renderRoster();
+    if (!saveCustoms()) toast('⚠ 策略已创建，但本地存储写入失败（刷新后会丢失）', 'err');
+    renderLibrary(); renderRoster();
     closeEditor();
   }
 
@@ -586,13 +632,75 @@ function onTick(me, world, api) {
   }
 
   // ============================================================ 规则弹窗 / 速查
+  // 弹窗无障碍：打开时记下焦点、设为 dialog 并把焦点移进去；Esc 或关闭后把焦点还回去。
+  // 以前 Esc 关不掉、关闭后焦点掉到 body，键盘用户在弹窗和大厅之间来回 Tab。
+  const MODALS = ['editorModal', 'rulesModal', 'resultModal'];
+  const modalStack = [];
+  function setModalA11y(id) {
+    const m = $(id);
+    if (!m) return;
+    if (!m.__closer) {
+      // 关闭按钮各自有监听器；这里只负责 Esc 关闭时的兜底：没有专门关闭按钮的弹窗直接隐藏
+      m.__closer = () => { m.classList.add('hidden'); };
+    }
+  }
+  function releaseModal(m) {
+    const i = modalStack.indexOf(m);
+    if (i >= 0) modalStack.splice(i, 1);
+    m.removeAttribute('aria-modal');
+    const back = m.__returnFocus;
+    m.__returnFocus = null;
+    // 只把焦点还给仍然可见的元素（打开弹窗的按钮可能已被重绘移除）
+    if (back && back.isConnected && typeof back.focus === 'function') { try { back.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ } }
+  }
+  function watchModal(id) {
+    const m = $(id);
+    if (!m) return;
+    setModalA11y(id);
+    m.setAttribute('role', 'dialog');
+    const title = m.querySelector('h2');
+    if (title) m.setAttribute('aria-labelledby', title.id || (title.id = id + 'Title'));
+    m.setAttribute('aria-modal', 'true');
+    m.tabIndex = -1;
+    if (modalStack[modalStack.length - 1] !== m) {
+      m.__returnFocus = document.activeElement;
+      modalStack.push(m);
+      // 等一帧再聚焦：元素刚显示出来时部分浏览器还不可聚焦
+      requestAnimationFrame(() => {
+        if (m.classList.contains('hidden')) return;
+        const el = m.querySelector('input, textarea, button');
+        try { if (el) el.focus({ preventScroll: true }); else m.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ }
+      });
+    }
+  }
+  function watchModals() {
+    for (const id of MODALS) {
+      const m = $(id);
+      if (!m) continue;
+      setModalA11y(id);
+      // 用属性观察代替在每处打开/关闭的地方加样板：弹窗显隐都是切 .hidden。
+      // 注意去掉 role="dialog" 要在离开 aria-modal 时一起做，避免焦点已回大厅、屏幕阅读器还认为在弹窗里。
+      new MutationObserver(() => { if (!m.classList.contains('hidden')) watchModal(id); else if (modalStack.indexOf(m) >= 0) releaseModal(m); })
+        .observe(m, { attributes: true, attributeFilter: ['class'] });
+      if (!m.classList.contains('hidden')) watchModal(id);
+    }
+    window.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !modalStack.length) return;
+      const m = modalStack[modalStack.length - 1];
+      e.preventDefault();
+      const btn = m.querySelector('#btnEditorClose, #btnRulesClose, #btnResultLobby, .modal-close');
+      if (btn) btn.click(); else m.classList.add('hidden');
+    });
+  }
+
   function bindModals() {
     $('btnNet').addEventListener('click', () => window.TankNet.openModal());
     $('btnRules').addEventListener('click', () => $('rulesModal').classList.remove('hidden'));
     $('btnRulesClose').addEventListener('click', () => $('rulesModal').classList.add('hidden'));
-    for (const id of ['editorModal', 'rulesModal']) {
+    for (const id of ['editorModal', 'rulesModal', 'netModal']) {
       $(id).addEventListener('click', (e) => { if (e.target === $(id)) $(id).classList.add('hidden'); });
     }
+    watchModals();
   }
 
   function buildCheatSheet() {
@@ -608,14 +716,14 @@ function onTick(me, world, api) {
       '<tr><td>effects</td><td>身上 buff 列表 [{type, remaining}]</td></tr>' +
       '<tr><td>shield cloaked protected blocked</td><td>护盾 / 隐身 / 出生保护 / 本tick撞墙</td></tr>' +
       '<tr><td>move turn</td><td>上一个 tick 实际执行的移动/转向输入</td></tr>' +
-      `<tr><td>idle idleLeft</td><td>罚站：原地不动了多久(s) / 再过几秒开始掉血（离开 ${P.idleRadius} 像素才算动过）</td></tr>` +
+      `<tr><td>idle idleLeft</td><td>罚站：原地不动了多久(s) / 距第一次掉血还有几秒（满 ${P.idleBurn} 秒开始累计、第 ${P.idleBurn + P.idlePeriod} 秒见血；离开 ${P.idleRadius} 像素才算动过）</td></tr>` +
       '<tr><td>anchorX anchorY</td><td>判定“原地”的锚点坐标，离它够远罚站计时才会清零</td></tr>' +
       '<tr><td>inLava</td><td>自己是否站在熔岩里（关闭熔岩蔓延时恒为 false）</td></tr>' +
       '<tr><td>cell kills deaths score</td><td>所在格 / 击杀 / 阵亡 / 得分</td></tr></table>' +
       '<h4>world</h4>' +
       '<table><tr><th>字段</th><th>说明</th></tr>' +
       '<tr><td>tick time dt timeLeft</td><td>帧号 / 对局时间 / 步长 / 本局或本回合剩余时间</td></tr>' +
-      '<tr><td>mode phase round rounds</td><td>arena 限时混战 / survival 淘汰赛；阶段 playing·roundEnd·over；当前回合 / 总回合</td></tr>' +
+      '<tr><td>mode phase round rounds</td><td>arena 限时混战 / survival 淘汰赛 / score 无限积分；阶段 playing·roundEnd·over；当前回合 / 总回合</td></tr>' +
       '<tr><td>respawn</td><td>阵亡后是否复活（限时混战 true，淘汰赛 false）</td></tr>' +
       '<tr><td>cols rows cellSize width height</td><td>迷宫格数 / 格边长(32) / 世界大小</td></tr>' +
       '<tr><td>map</td><td>静态地图 {cols,rows,cellSize,width,height,walls[]}</td></tr>' +
@@ -626,7 +734,7 @@ function onTick(me, world, api) {
       '<tr><td>bullets[]</td><td>所有子弹：id owner x y angle speed vx vy r kind ghost bounces age life</td></tr>' +
       '<tr><td>items[]</td><td>场上道具：type x y cx cy ttl</td></tr>' +
       '<tr><td>beams[]</td><td>正在发光的激光束（points 折线）</td></tr>' +
-      '<tr><td>standings[]</td><td>积分榜 id name author kills deaths score hp alive</td></tr></table>' +
+      '<tr><td>standings[]</td><td>战况摘要（按 id 排列，不是名次）id name author kills deaths score hp alive</td></tr></table>' +
       '<h4>api（工具函数）</h4>' +
       '<table><tr><th>方法</th><th>说明</th></tr>' +
       '<tr><td>dist angleTo angleDiff</td><td>距离 / 方位角 / 角度差</td></tr>' +
@@ -656,7 +764,7 @@ function onTick(me, world, api) {
       `<tr><td>移动速度</td><td>${P.tankSpeed} px/s</td><td>射击间隔</td><td>${P.fireCooldown}s</td></tr>` +
       `<tr><td>转向速度</td><td>${P.turnSpeed} rad/s</td><td>子弹反弹</td><td>${P.bulletBounces} 次</td></tr>` +
       `<tr><td>生命</td><td>${P.maxHp}</td><td>在场子弹上限</td><td>${P.maxBullets}</td></tr>` +
-      `<tr><td>罚站判定半径</td><td>${P.idleRadius} px</td><td>罚站掉血</td><td>停满 ${P.idleBurn}s 起，每 ${P.idlePeriod}s 扣 1</td></tr></table>`;
+      `<tr><td>罚站判定半径</td><td>${P.idleRadius} px</td><td>罚站掉血</td><td>满 ${P.idleBurn + P.idlePeriod}s 首次扣 1，之后每 ${P.idlePeriod}s 扣 1</td></tr></table>`;
   }
 
   function buildRules() {
@@ -668,23 +776,25 @@ function onTick(me, world, api) {
       '<p>迷宫坦克对战：所有坦克都由「策略」（一段 JavaScript）自动操控，没有真人操作，用来比拼不同 AI / 不同算法写出的策略谁更强。' +
       '地图每局随机生成（递归回溯迷宫 + 环路 + 开阔房间，正中是一块互相连通的中央竞技场），出生点随机分散，子弹可以反弹，场上会随机刷出道具。' +
       '策略在局外编辑、保存、反复使用——你可以让其他 AI 帮你写策略（把 RULES.md 发给它），然后在这里排兵布阵。</p>' +
-      '<h4>两种模式</h4>' +
+      '<h4>三种模式</h4>' +
       '<p><b>限时混战</b>：固定时间内混战，阵亡 3 秒后随机复活（远离其他坦克），得分 = 击杀 − 阵亡，时间到按得分排名。<br>' +
       '<b>淘汰赛</b>：阵亡不复活，每击毁一辆坦克 +1 分；一个回合活到最后的坦克额外 +1 分。只剩一人或时间到，本回合结束，换一张全新迷宫进入下一回合，打满设定的回合数后按总分排名。<br>' +
-      '<b>决胜时刻</b>：淘汰赛中熔岩收完最后一圈后立刻进入决胜时刻——迷宫内部的隔墙全部消失（只留地图边界），所有人暴露在开阔地里自由乱斗；此后每 5 秒全场所有坦克生命 −1，直到决出唯一的幸存者。如果同一次掉血会让所有剩余坦克一起耗尽生命，则战功最高的那位保留 1 点生命，成为最后的胜者。策略可以用 <code>world.sudden</code> 感知决胜时刻、用 <code>world.wallsOpen</code> 判断隔墙是否已消失。</p>' +
+      '<b>无限积分</b>（联机房间）：阵亡不复活，击杀 +1 分、活到最后再 +1 分；本局只剩 1 人并保持 5 秒后结算，2.5 秒后自动开下一局。<br>' +
+      '<b>决胜时刻</b>：淘汰赛与无限积分中，熔岩收完最后一圈后立刻进入决胜时刻——迷宫内部的隔墙全部消失（只留地图边界），所有人暴露在开阔地里自由乱斗；此后每 5 秒全场所有坦克生命 −1，直到决出唯一的幸存者。淘汰赛最多再打 45 秒；无限积分没有 45 秒上限，直到只剩 1 人。如果同一次掉血会让所有剩余坦克一起耗尽生命，则战功最高的那位保留 1 点生命，成为最后的胜者。策略可以用 <code>world.sudden</code> 感知决胜时刻、用 <code>world.wallsOpen</code> 判断隔墙是否已消失。</p>' +
       '<h4>熔岩蔓延（可开关）</h4>' +
       '<p>开启后，从对局（回合）进行到 30% 时刻起，地图外圈的格子会一圈一圈变成熔岩，逼所有人向中央决战。' +
-      `泡在熔岩里每 1.5 秒扣 1 点生命，被熔岩烧毁不算自灭、也没有人拿到击杀。限时混战里熔岩最多收掉地图的一部分（留出足够大的战场），淘汰赛里会一直收到地图正中央。` +
+      `泡在熔岩里每 1.5 秒扣 1 点生命，被熔岩烧毁不算自灭、也没有人拿到击杀。限时混战里熔岩最多收掉地图的一部分（留出足够大的战场），淘汰赛/无限积分里会一直收到中央竞技场（高 3 行，宽度随地图为小 11 / 中 13 / 大 15 格）。` +
       '下一圈要被淹的格子会提前闪烁，策略可以用 <code>api.zonePlan()</code> 得到撤离路线（每收一圈之前，下一圈的安全区内部保证互相连通）。</p>' +
       '<h4>不要原地不动</h4>' +
-      `<p>在一小片范围内（半径 ${P.idleRadius} 像素）停留超过 ${P.idleWarn} 秒会收到警告（坦克下方出现倒计时环），停满 ${P.idleBurn} 秒后每 ${P.idlePeriod} 秒扣 1 点生命，直到离开。` +
+      `<p>在一小片范围内（半径 ${P.idleRadius} 像素）停留超过 ${P.idleWarn} 秒会收到警告（坦克下方出现倒计时环），满 ${P.idleBurn} 秒开始累计罚站时间，第 ${P.idleBurn + P.idlePeriod} 秒第一次扣 1 点生命，之后每 ${P.idlePeriod} 秒扣 1 点，直到离开。` +
       '原地打转、来回抖动都算没动。熔岩把安全区压得很小时这条规则自动暂停。策略可以用 <code>me.idle</code> 查看自己停了多久，用 <code>api.leaveSpot()</code> 拿到脱身动作。</p>' +
       '<h4>战斗规则</h4>' +
       '<p>· 每辆坦克 3 点生命，被子弹（含反弹弹、别人的和自己的）打中扣 1 点，激光同理。<br>' +
-      '· 子弹撞墙反弹（普通弹 2 次），弹道用 <code>api.traceBullet</code> 可以完整预测。<br>' +
+      '· 子弹撞墙反弹（普通弹 6 次；重炮 4 次、追踪弹 5 次、弹跳道具 8 次），弹道用 <code>api.traceBullet</code> 可以完整预测。<br>' +
       '· 出生有 1.5 秒保护（虚线圈），开炮立即解除。<br>' +
       '· 隐身状态的坦克不会出现在敌人的 enemies 里，但它的子弹看得见。<br>' +
-      '· 策略每次 onTick 超过 150ms 视为死循环，该坦克的策略会被停用（原地不动，直到被罚站规则淘汰）。</p>' +
+      '· 策略每次 onTick 超过 150ms 记一次超时，连续 3 次视为死循环，该坦克的策略会被停用（原地不动，直到被罚站规则淘汰）。<br>' +
+      '· 回合结束瞬间胜负立即结算发奖；但已在空中的子弹不会消失，会在等待画面里继续飞行并<b>照常计分</b>（“最后一击也算数”，设计机制，详见 RULES.md）。</p>' +
       '<h4>道具（随机刷新，走过去自动拾取）</h4>' +
       `<table><tr><th>道具</th><th>效果</th><th>持续</th></tr>${items}</table>` +
       '<h4>策略接口</h4>' +
@@ -709,6 +819,15 @@ function onTick(me, world, api) {
       App.battle.selectedId = +tr.dataset.id;
       renderStandings();
     });
+    // 键盘等价操作：行可 Tab 聚焦，回车/空格即选中（行已设 tabIndex=0）
+    $('standingsBody').addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const tr = e.target.closest ? e.target.closest('tr[data-id]') : null;
+      if (!tr || !App.battle) return;
+      e.preventDefault();
+      App.battle.selectedId = +tr.dataset.id;
+      renderStandings();
+    });
     $('btnPause').addEventListener('click', togglePause);
     $('btnNames').addEventListener('click', () => {
       App.settings.showNames = App.settings.showNames === false;
@@ -718,7 +837,10 @@ function onTick(me, world, api) {
     $('btnGiveUp').addEventListener('click', () => {
       const b = App.battle;
       if (b && b.net) { window.TankNet.leaveBattle(); return; }   // 联机：离开房间（这辆坦克交给 AI）
-      if (b && !b.state.over) engine.finish(b.state, 'manual');
+      if (b && !b.state.over) {
+        engine.finish(b.state, 'manual');
+        finishLocalBattle();       // 立即收尾 HUD 并弹出结算页，不等主循环下一拍
+      }
     });
     $('segSpeed').addEventListener('click', (e) => {
       if (App.battle && App.battle.net) { toast('联机对战的节奏由服务器统一控制', 'warn'); return; }
@@ -738,10 +860,19 @@ function onTick(me, world, api) {
       $('resultModal').classList.add('hidden'); endBattle(); switchView('lobby');
     });
     window.addEventListener('keydown', (e) => {
-      if (e.code === 'Space' && App.battle && !$('battleView').classList.contains('hidden') &&
-          $('editorModal').classList.contains('hidden') && $('rulesModal').classList.contains('hidden')) {
-        e.preventDefault(); togglePause();
-      }
+      // 空格：AI 观战里是暂停；人机/联机里在 bindHumanInput 里作为定位脉冲。
+      // 只在无文本焦点、非长按重复时生效。
+      if (e.code !== 'Space' || e.repeat) return;
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable)) return;
+      // 焦点在按钮上时，空格的默认行为就是“点击该按钮”：再处理一次会暂停又立刻继续
+      if (ae && (ae.tagName === 'BUTTON' || ae.getAttribute('role') === 'button')) return;
+      if (!App.battle || $('battleView').classList.contains('hidden')) return;
+      if (!$('editorModal').classList.contains('hidden') || !$('rulesModal').classList.contains('hidden')) return;
+      if (App.battle.humanId) return;   // 人机对战：空格=定位，由 bindHumanInput 处理
+      if (App.battle.net) return;       // 联机：节奏归服务器
+      e.preventDefault();
+      togglePause();
     });
   }
 
@@ -799,10 +930,18 @@ function onTick(me, world, api) {
     canvas.addEventListener('dblclick', (e) => e.preventDefault());
     window.addEventListener('keydown', (e) => {
       if (!humanModeOn()) return;
+      if (e.repeat) return;                                            // 长按不重复触发
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable)) return;
       if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); renderer.pingSelf(); return; }   // 空格：闪一下自己的位置
       if (BLOCK_KEYS.indexOf(e.key) >= 0) { e.preventDefault(); return; }   // 方向键交给游戏，不滚动页面
       if (e.key === 'p' || e.key === 'P') { e.preventDefault(); togglePause(); }
     });
+    // 手机：触屏指针活动后屏蔽随后补发的“合成鼠标事件”，否则一次点按会同时改 p.down 与触摸状态
+    const touchMode = () => document.body.classList.contains('is-mobile');
+    canvas.addEventListener('mousemove', (e) => { if (touchMode()) e.stopImmediatePropagation(); }, true);
+    canvas.addEventListener('mouseenter', (e) => { if (touchMode()) e.stopImmediatePropagation(); }, true);
+    canvas.addEventListener('mousedown', (e) => { if (touchMode()) e.stopImmediatePropagation(); }, true);
   }
 
   // 真人动作：坦克朝光标方向转；离得远就向前开，贴得太近就停住；大角度偏差时先原地转向
@@ -889,6 +1028,11 @@ function onTick(me, world, api) {
     $('lobbyView').classList.toggle('hidden', v !== 'lobby');
     $('battleView').classList.toggle('hidden', v !== 'battle');
     if (v === 'battle') renderer.resize();
+    // 回大厅时清掉“人机对战”专属的样式与提示：否则下一局进入前会短暂复用上一局的布局
+    if (v === 'lobby') {
+      $('battleView').classList.remove('human-mode');
+      $('humanHint').classList.add('hidden');
+    }
   }
 
   function togglePause() {
@@ -999,6 +1143,10 @@ function onTick(me, world, api) {
     }
     const many = state.tanks.length > 60;                  // 大场面：大脑分帧思考，其余 tick 复用上次动作
     const stride = 3;
+    // 回合间等待（roundEnd 颁奖画面）里引擎不读动作：此时还让策略思考只是白烧 CPU，
+    // 而且策略卡顿时会把“连续 3 次超时”的计数刷满，在全场开新回合的一瞬间被误杀。
+    // 暂停/结算同理。只保留“补发超时帧”的泵，让 Worker 不丢帧。
+    const idle = state.over || b.paused || (state.phase !== 'playing' && state.phase !== 'over');
     const jobs = state.tanks.map((t, i) => {
       if (b.humanId && t.id === b.humanId) {              // 真人：直接用鼠标输入，不经过沙箱
         const act = humanAction(state, t);
@@ -1007,6 +1155,7 @@ function onTick(me, world, api) {
       }
       const brain = b.brains[i];
       if (!t.alive || !brain || brain.dead) return Promise.resolve(null);
+      if (idle) return Promise.resolve(null);
       if (many && (state.tick + t.id) % stride !== 0 && brain.__cachedAct !== undefined) {
         return Promise.resolve(brain.__cachedAct);
       }
@@ -1042,11 +1191,18 @@ function onTick(me, world, api) {
       nextTickAt += tickMs();
       if (nextTickAt < performance.now() - 150) nextTickAt = performance.now() + tickMs();
     }
-    if (b.running && b.state.over) {
-      if (App.hudTimer) { clearInterval(App.hudTimer); App.hudTimer = 0; }
-      updateHud();
-      showResult();
-    }
+    // 对局结束（含手动结束）：无论从循环里哪条路径退出，都统一走一次收尾
+    if (b.running && b.state.over) finishLocalBattle();
+  }
+
+  // 对局结束收尾：清 HUD 定时器、刷一帧 HUD、弹结算页。手动结束和自然结束共用，
+  // 避免出现“引擎已 over 但结算页永远不弹”的岔路。
+  function finishLocalBattle() {
+    const b = App.battle;
+    if (!b || !b.state.over) return;
+    if (App.hudTimer) { clearInterval(App.hudTimer); App.hudTimer = 0; }
+    updateHud();
+    showResult();
   }
 
   function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
@@ -1130,7 +1286,13 @@ function onTick(me, world, api) {
     renderFeed();
   }
 
-  function fmtTime(t) { return t.toFixed(1).padStart(5, '0') + 's'; }
+  function fmtTime(t) {
+    // 快照缺失时 st.time 可能是 undefined：直接 toFixed 会显示 "0NaN"，列宽也会错位
+    const v = Number.isFinite(t) ? Math.max(0, t) : 0;
+    if (v >= 600) { const m = Math.floor(v / 60); return m + ':' + (v - m * 60).toFixed(1).padStart(4, '0'); }
+    const s = v.toFixed(1);
+    return (s.length < 5 ? '0'.repeat(5 - s.length) : '') + s + 's';
+  }
 
   // 只在内容真的变了的时候才写 DOM（对战页每秒要刷新好几次 HUD，整块重建 innerHTML 既费 CPU 又会打断点击/hover）
   function setText(el, v) { if (el.__v !== v) { el.__v = v; el.textContent = v; } }
@@ -1173,19 +1335,21 @@ function onTick(me, world, api) {
     const host = $('standingsBody');
     const list = engine.getStandings(b.state);
     if (stBattle !== b || !stRows || stRows.size !== list.length) {
-      host.innerHTML = '<table><tr><th>#</th><th>坦克</th><th>分</th><th>杀/亡</th><th>生命</th></tr></table>';
-      const table = host.firstChild;
+      host.innerHTML = '<table><thead><tr><th>#</th><th>坦克</th><th>分</th><th>杀/亡</th><th>生命</th></tr></thead><tbody></tbody></table>';
+      const tbody = host.querySelector('tbody');
       stRows = new Map();
       for (const s of list) {
         const tr = document.createElement('tr');
         tr.dataset.id = s.id;
+        // 行可以用键盘选中（原来只有鼠标：Tab 到不了、回车没反应）
+        tr.tabIndex = 0;
         tr.innerHTML = '<td></td><td><span class="dot"></span><span class="nm"></span><span class="flags"></span></td><td></td><td></td><td></td>';
         const nameCell = tr.children[1];
         stRows.set(s.id, {
           tr, rank: tr.children[0], dot: nameCell.children[0], nm: nameCell.children[1], flags: nameCell.children[2],
           score: tr.children[2], kd: tr.children[3], hp: tr.children[4],
         });
-        table.appendChild(tr);
+        tbody.appendChild(tr);
       }
       stBattle = b; stOrder = '';
     }
@@ -1218,13 +1382,13 @@ function onTick(me, world, api) {
     const order = list.map((s) => s.id).join(',');
     if (order !== stOrder) {
       stOrder = order;
-      const table = host.firstChild;
-      let node = table && table.firstChild;   // 第一行是表头，逐行往下对；只移动真正错位的行
+      const tbody = host.querySelector('tbody');
+      let node = tbody && tbody.firstChild;   // 只在 tbody 里重排数据行，表头（thead）永远在最上面
       for (const s of list) {
         const r = stRows.get(s.id);
         if (!r) continue;
         if (node === r.tr) { node = r.tr.nextSibling; continue; }
-        table.insertBefore(r.tr, node);
+        tbody.insertBefore(r.tr, node);
       }
     }
   }
@@ -1236,9 +1400,11 @@ function onTick(me, world, api) {
     const st = b.state, cfg = st.config;
     const mapName = { small: '小图', medium: '中图', large: '大图' }[cfg.mapSize] || cfg.mapSize;
     const z = st.zone, nextIn = engine.zoneNextIn(st);
-    const zoneText = !z ? '' : nextIn == null ? (z.level > 0 ? ' · 🌋 熔岩已收完' : '') : ` · 🌋 ${z.level}/${z.maxLevel} 圈，下一圈 ${Math.max(0, nextIn).toFixed(1)}s`;
-    const suddenText = st.sudden && st.phase === 'playing' ? ` · ⚔ 决胜时刻，还剩 ${Math.max(0, Math.ceil(st.sudden.left))}s` : '';
-    const clock = st.sudden ? `还剩 ${Math.max(0, Math.ceil(st.sudden.left))}s` : `剩余 ${Math.max(0, Math.ceil(cfg.roundTime - st.roundTime))}s`;
+    const zoneText = !z ? '' : nextIn == null ? (z.level >= z.maxLevel ? ' · 🌋 熔岩已收完' : '') : ` · 🌋 ${z.level}/${z.maxLevel} 圈，下一圈 ${Math.max(0, nextIn).toFixed(1)}s`;
+    const suddenText = st.sudden && st.phase === 'playing'
+      ? (st.sudden.left > 0 ? ` · ⚔ 决胜时刻，还剩 ${Math.max(0, Math.ceil(st.sudden.left))}s` : ' · ⚔ 决胜时刻（持续掉血）')
+      : '';
+    const clock = st.sudden ? (st.sudden.left > 0 ? `还剩 ${Math.max(0, Math.ceil(st.sudden.left))}s` : '决胜时刻') : `剩余 ${Math.max(0, Math.ceil(cfg.roundTime - st.roundTime))}s`;
     const modeName = (b.net ? (b.spectate ? '👀 联机观战' : '🌐 联机对战') : b.humanId ? '🖱 人机对战' : (cfg.mode === 'arena' ? '限时混战' : cfg.mode === 'score' ? '♾ 无限积分' : '淘汰赛')) + (b.swarm ? ' · 🐝 简易 AI' : '');
     const me = b.humanId ? st.byId[b.humanId] : null;
     const meDead = me && !me.alive ? ' · 你已淘汰，观战中' : '';
@@ -1356,7 +1522,11 @@ function onTick(me, world, api) {
     const bonus = (st.config && st.config.winBonus != null) ? st.config.winBonus : engine.WIN_BONUS;
     return t.kills + bonus * (t.wins || 0);
   }
-  function fmtScore(v) { return (v >= 0 ? '+' : '') + v; }
+  function fmtScore(v) {
+    // 联机结算来自服务器，老版本/字段缺失时可能是 undefined，不能显示成 "+undefined"
+    const n = Number.isFinite(+v) ? +v : 0;
+    return (n >= 0 ? '+' : '') + n;
+  }
 
   // ============================================================ 渲染循环
   let lastFrameTs = 0;
