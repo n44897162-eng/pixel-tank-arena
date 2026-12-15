@@ -169,8 +169,9 @@ function getRaw(rawPath) {
     B.send({ t: 'ready', on: true });
     await A.wait((m) => m.t === 'room' && m.room.players.every((p) => p.ready || p.id === roomA.room.hostId), 2000, '全员准备');
     A.send({ t: 'start' });
-    const startA = await A.wait((m) => m.t === 'start', 3000, 'start');
-    const startB = await B.wait((m) => m.t === 'start', 3000, 'start');
+    // 共享 CI runner 偶尔会让启动 tick 晚到；这里只验证广播，不测延迟，给足 8 秒。
+    const startA = await A.wait((m) => m.t === 'start', 8000, 'start');
+    const startB = await B.wait((m) => m.t === 'start', 8000, 'start');
     ok('双方收到开局消息', startA.you.tankId === 1 && startB.you.tankId === 2);
     ok('开局列出 2 辆坦克（全部真人）', startA.tanks.length === 2 && startA.tanks.every((t) => t.human));
 
