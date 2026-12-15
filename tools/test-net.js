@@ -166,12 +166,15 @@ function getRaw(rawPath) {
     ok('有玩家未准备时拒绝开局', /准备/.test(err.msg), err.msg);
 
     // 准备 → 开局
+    // 注意：不能等 players.every(ready || host)——B 刚加入时的旧 room 消息里
+    // 只有房主一人，every() 恒为 true，会在 B 真正 ready 之前就放行，随后
+    // start 被服务器拒绝、测试却一直等 start。必须等到 B 自己的 ready 位。
+    const bId = B.msgs.find((m) => m.t === 'welcome').id;
     B.send({ t: 'ready', on: true });
-    await A.wait((m) => m.t === 'room' && m.room.players.every((p) => p.ready || p.id === roomA.room.hostId), 2000, '全员准备');
+    await A.wait((m) => m.t === 'room' && m.room.players.some((p) => p.id === bId && p.ready), 3000, 'B 已准备');
     A.send({ t: 'start' });
-    // 共享 CI runner 偶尔会让启动 tick 晚到；这里只验证广播，不测延迟，给足 8 秒。
-    const startA = await A.wait((m) => m.t === 'start', 8000, 'start');
-    const startB = await B.wait((m) => m.t === 'start', 8000, 'start');
+    const startA = await A.wait((m) => m.t === 'start', 3000, 'start');
+    const startB = await B.wait((m) => m.t === 'start', 3000, 'start');
     ok('双方收到开局消息', startA.you.tankId === 1 && startB.you.tankId === 2);
     ok('开局列出 2 辆坦克（全部真人）', startA.tanks.length === 2 && startA.tanks.every((t) => t.human));
 
