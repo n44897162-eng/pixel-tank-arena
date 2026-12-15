@@ -27,10 +27,12 @@ function ok(name, cond, extra) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------------------------------------------------------------- 服务器
-function startServer() {
+function startServer(port, env) {
+  const p = port || PORT;
+  const base = 'http://127.0.0.1:' + p;
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [path.join(__dirname, 'server.js'), String(PORT)], {
-      cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
+    const child = spawn(process.execPath, [path.join(__dirname, 'server.js'), String(p), '127.0.0.1'], {
+      cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: Object.assign({}, process.env, env || {}),
     });
     let out = '';
     child.stdout.on('data', (d) => { out += d.toString(); });
@@ -41,7 +43,7 @@ function startServer() {
     (async function poll() {
       while (Date.now() < deadline) {
         try {
-          const res = await fetch(URL_HTTP + '/api/status');
+          const res = await fetch(base + '/api/status');
           if (res.ok) { resolve(child); return; }
         } catch (e) { /* 还没起来 */ }
         await sleep(100);
@@ -53,15 +55,17 @@ function startServer() {
 
 // ---------------------------------------------------------------- 客户端
 class Client {
-  constructor(name, token) {
+  constructor(name, token, url) {
     this.name = name;
     this.token = token || '';
+    this.url = url || URL_WS;
     this.msgs = [];
     this.closed = false;
+    this.closeCode = null;
   }
   connect() {
     return new Promise((resolve, reject) => {
-      this.ws = new WebSocket(URL_WS);
+      this.ws = new WebSocket(this.url);
       const timer = setTimeout(() => reject(new Error(this.name + ' 连接超时')), 4000);
       this.ws.onopen = () => {
         clearTimeout(timer);
@@ -75,7 +79,7 @@ class Client {
         this.msgs.push(m);
         if (this.waiter && this.waiter.pred(m)) { const w = this.waiter; this.waiter = null; w.resolve(m); }
       };
-      this.ws.onclose = () => { this.closed = true; };
+      this.ws.onclose = (ev) => { this.closed = true; this.closeCode = (ev && ev.code) || null; };
     });
   }
   send(obj) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj)); }
@@ -209,9 +213,14 @@ function getRaw(rawPath) {
     const leaveEv = await A.wait((m) => m.t === 'snap' && (m.ev || []).some((e) => e && e.type === 'netLeave'), 4000, 'netLeave');
     const ev = leaveEv.ev.find((e) => e && e.type === 'netLeave');
     ok('掉线后广播 netLeave（含接管者名字）', ev && ev.name === '测试B' && !!ev.bot, JSON.stringify(ev));
+    await sleep(1200);
+    const midBot = A.last((m) => m.t === 'snap').tanks.find((r) => r[0] === 2);
     await sleep(1500);
     const afterBot = A.last((m) => m.t === 'snap').tanks.find((r) => r[0] === 2);
-    const botMoved = Math.hypot(afterBot[1] - tank2Before[1], afterBot[2] - tank2Before[2]);
+    // 策略可能先原地转向再起步，取两个时间窗口里位移较大的一个，避免偶发误报
+    const movedEarly = Math.hypot(midBot[1] - tank2Before[1], midBot[2] - tank2Before[2]);
+    const movedLate = Math.hypot(afterBot[1] - tank2Before[1], afterBot[2] - tank2Before[2]);
+    const botMoved = Math.max(movedEarly, movedLate);
     ok('AI 接管后坦克继续行动（位移 > 5px）', botMoved > 5, '位移 ' + Math.round(botMoved) + 'px');
 
     // 观战：房间已满（2/2）且进行中，仍可加入，拿到 tankId=0 的开局镜像
@@ -231,6 +240,55 @@ function getRaw(rawPath) {
     ok('断线重连回到原座位（tankId 不变）', !!b2Start && b2Start.you.tankId === 2, JSON.stringify(b2Start && b2Start.you));
     const rejoinEv = await A.wait((m) => m.t === 'snap' && (m.ev || []).some((e) => e && e.type === 'netReconnect'), 3000, 'netReconnect');
     ok('重连后广播 netReconnect', !!rejoinEv);
+
+    // 同 token 第二连接（两个窗口同时在线）：旧连接必须被踢掉，新连接回原座位，人数不重复
+    const B3 = new Client('测试B', 'tok-test-b');
+    await B3.connect();
+    B3.send({ t: 'join', code, token: 'tok-test-b' });
+    const b3Start = await B3.wait((m) => m.t === 'start', 3000, '双连接 start');
+    ok('同 token 第二连接回到原座位（tankId=2）', !!b3Start && b3Start.you.tankId === 2, JSON.stringify(b3Start && b3Start.you));
+    const kickMsg = await B2.wait((m) => m.t === 'err' && /另一个窗口/.test(m.msg), 3000, '踢下线通知');
+    ok('旧连接收到踢下线通知（fatal，客户端不再自动重连）', !!kickMsg && kickMsg.fatal === true, kickMsg && JSON.stringify(kickMsg));
+    await sleep(300);
+    ok('旧连接已关闭（1008）', B2.closed && B2.closeCode === 1008, 'closed=' + B2.closed + ' code=' + B2.closeCode);
+    await sleep(400);
+    const roomKick = A.last((m) => m.t === 'room');
+    const humanKick = roomKick ? roomKick.room.players.filter((p) => !p.spec) : [];
+    ok('踢旧连接后真人仍为 2 人', humanKick.length === 2 && roomKick.room.spectators === 1, roomKick && JSON.stringify(roomKick.room.players.map((p) => p.name + (p.spec ? '(观战)' : ''))));
+
+    // 房主自己的第二个窗口：旧连接被踢后不能留下 0 号房主（否则永远没人能开局）
+    const D = new Client('房主D', 'tok-test-d');
+    const D2 = new Client('房主D', 'tok-test-d');
+    await D.connect();
+    D.send({ t: 'create', settings: { mode: 'survival', mapSize: 'small', tankCount: 2, rounds: 1, roundTime: 15, items: false, lava: false, lavaSpeed: 1, seed: 7 } });
+    const dRoom = await D.wait((m) => m.t === 'room', 2000, '房主D 建房');
+    await D2.connect();
+    D2.send({ t: 'join', code: dRoom.room.code });
+    const d2Room = await D2.wait((m) => m.t === 'room', 2000, '房主D 第二连接');
+    ok('房主第二窗口接管房主', d2Room.room.youAreHost === true && d2Room.room.hostId === d2Room.room.players[0].id, JSON.stringify(d2Room.room));
+    D2.send({ t: 'start' });
+    const dStart = await D2.wait((m) => m.t === 'start', 3000, '房主D 开局');
+    ok('新连接以房主身份能开始对局', !!dStart, dStart ? '' : '没有收到 start');
+    D2.close();
+
+    // 空闲回收：删房时必须清掉连接上的 roomCode，否则同一连接再建房会被静默锁死
+    const idlePort = PORT + 1;
+    const idleSrv = await startServer(idlePort, { PTA_ROOM_IDLE_MS: '1200' });
+    const E = new Client('空闲E', 'tok-test-e', 'ws://127.0.0.1:' + idlePort + '/ws');
+    await E.connect();
+    const idleSettings = { mode: 'survival', mapSize: 'small', tankCount: 2, rounds: 1, roundTime: 15, items: false, lava: false, lavaSpeed: 1, seed: 9 };
+    E.send({ t: 'create', settings: idleSettings });
+    const eRoom = await E.wait((m) => m.t === 'room', 2000, '空闲建房');
+    ok('空闲测试房已建', !!eRoom);
+    const eFatal = await E.wait((m) => m.t === 'err' && m.fatal, 5000, '空闲回收');
+    ok('空闲房被回收并通知（fatal）', !!eFatal);
+    E.msgs.length = 0;
+    E.send({ t: 'create', settings: idleSettings });
+    const eAgain = await E.wait((m) => m.t === 'room', 2000, '回收后重新建房');
+    ok('空闲回收后同一连接能重新建房', !!eAgain, eAgain ? '' : '被 client.roomCode 锁死');
+    E.close();
+    idleSrv.kill();
+    await sleep(150);
 
     // 静态文件越界防护
     const bad = await getRaw('/..%2f..%2fpackage.json');

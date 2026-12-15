@@ -121,6 +121,7 @@
   function forceForNewBattle() {
     orientPref = 'auto';
     stayPortrait = false;
+    userChosePortrait = false;   // 新对局 = 重新给一次横屏建议
     rotFallback = false;
     pendingLock = false;
     lockLandscape();
@@ -155,19 +156,24 @@
     if (!side) return;
     side.classList.add('open');
     side.dataset.tab = tab;
+    document.body.classList.add('side-open');   // 供 CSS 把摇杆抬到抽屉之上
     if (sideTabs) {
       Array.prototype.forEach.call(sideTabs.querySelectorAll('button[data-tab]'), function (b) {
         b.classList.toggle('active', b.dataset.tab === tab);
       });
     }
   }
-  function closeSide() { if (side) side.classList.remove('open'); }
+  function closeSide() {
+    if (side) side.classList.remove('open');
+    document.body.classList.remove('side-open');
+  }
   if (sideTabs) {
     sideTabs.addEventListener('click', function (e) {
       var b = e.target.closest ? e.target.closest('button') : null;
       if (!b) return;
+      // ✕ 关闭按钮同时带 data-tab="close"（CSS 选择器不匹配任何面板），必须先于 tab 分支判断
+      if (b.classList.contains('side-close')) { closeSide(); return; }
       if (b.dataset.tab) openSide(b.dataset.tab);
-      else if (b.classList.contains('side-close')) closeSide();
     });
   }
   var btnSideToggle = $('btnSideToggle');
@@ -210,6 +216,8 @@
     var portrait = window.innerHeight > window.innerWidth;
     // 系统方向锁不可用的环境（realme 自带浏览器/微信等）不等待，进对战就直接转画面；
     // 有接口的环境最多等 500ms，等系统真的转过去（转过去了 portrait 变 false，会自动取消画面旋转）。
+    // 注意 rotFallback 只能在这里“置 true”；打开旋转提示（showRotate）时必须同步把它置 false，
+    // 否则提示与强制旋转会互相抵消又互相触发，竖屏手机上画面来回抖。
     var waitMs = hasLockApi() ? 500 : 0;
     if (on && humanBattle() && orientPref !== 'portrait' && portrait && Date.now() - battleStartAt >= waitMs) {
       rotFallback = true;
@@ -230,6 +238,8 @@
       }
     }
     var showRotate = on && portrait && humanBattle() && !stayPortrait && orientPref !== 'portrait' && !forceRot;
+    // 一旦开始显示“把手机横过来”，本次对局就不再自动强制旋转，避免两者抢同一个状态来回闪
+    if (showRotate) rotFallback = false;
     document.body.classList.toggle('show-rotate', showRotate);
     // 顶栏小标签：告诉用户（和排查时的我们）当前是哪条路径
     var badge = $('orientBadge');
@@ -259,14 +269,17 @@
     }
   }
   var stayBtn = $('btnStayPortrait');
+  var userChosePortrait = false;   // 用户点过“仍要竖屏”：旋转系统后不再自动恢复横屏提示
   if (stayBtn) stayBtn.addEventListener('click', function () {
     orientPref = 'portrait';
     stayPortrait = true;
+    userChosePortrait = true;
     document.body.classList.remove('show-rotate');
     updateOrientBtn();
   });
   window.addEventListener('orientationchange', function () {
-    if (orientPref === 'auto') stayPortrait = false;
+    // 用户显式选过竖屏就尊重选择；否则系统转回竖屏时重新提示
+    if (orientPref === 'auto' && !userChosePortrait) stayPortrait = false;
   });
   if (window.MutationObserver && battleView) {
     new MutationObserver(syncLayout).observe(battleView, { attributes: true, attributeFilter: ['class'] });
@@ -281,6 +294,7 @@
   var stickActive = false, stickId = null;
   var vec = { x: 0, y: 0, mag: 0 };
   var fire = false;
+  var firePointers = {};   // 开火键上的 pointerId 集合：多指任一按住都持续开火
   var R = 50;
 
   function setKnob(dx, dy) {
@@ -311,6 +325,8 @@
   if (stick) {
     stick.addEventListener('pointerdown', function (e) {
       e.preventDefault();
+      // 已经有一根手指在控摇杆时，第二根手指不抢控制权（stickId 只认第一根）
+      if (stickActive && stickId !== null && e.pointerId !== stickId) return;
       stickActive = true; stickId = e.pointerId;
       if (stick.setPointerCapture) { try { stick.setPointerCapture(e.pointerId); } catch (err) {} }
       stickMove(e);
@@ -329,10 +345,24 @@
     applyAim();
   }
   if (fireBtn) {
-    fireBtn.addEventListener('pointerdown', function (e) { e.preventDefault(); setFire(true); });
-    fireBtn.addEventListener('pointerup', function (e) { e.preventDefault(); setFire(false); });
-    fireBtn.addEventListener('pointercancel', function () { setFire(false); });
-    fireBtn.addEventListener('pointerleave', function () { setFire(false); });
+    fireBtn.addEventListener('pointerdown', function (e) {
+      e.preventDefault();
+      firePointers[e.pointerId] = true;    // 多指：任何一根手指按住都算开火，全部抬起才停
+      setFire(true);
+    });
+    fireBtn.addEventListener('pointerup', function (e) {
+      e.preventDefault();
+      delete firePointers[e.pointerId];
+      setFire(Object.keys(firePointers).length > 0);
+    });
+    fireBtn.addEventListener('pointercancel', function (e) {
+      delete firePointers[e.pointerId];
+      setFire(Object.keys(firePointers).length > 0);
+    });
+    fireBtn.addEventListener('pointerleave', function (e) {
+      delete firePointers[e.pointerId];
+      setFire(Object.keys(firePointers).length > 0);
+    });
   }
 
   /* ---------- 📍 标记 ---------- */

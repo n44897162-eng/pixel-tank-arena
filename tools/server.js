@@ -26,7 +26,7 @@ const { attachWebSocket } = require('./net/ws');
 const { loadBuiltins, createBot } = require('./net/bots');
 
 const ROOT = path.join(__dirname, '..');
-const VERSION = '1.7.3';
+const VERSION = '1.7.4';
 const TICK = 30;                                  // 服务器模拟频率（与游戏引擎一致）
 const SNAPSHOT_EVERY = 2;                         // 每 2 个 tick 发一次快照
 const SNAPSHOT_HZ = TICK / SNAPSHOT_EVERY;        // = 15Hz
@@ -36,12 +36,14 @@ const ROOM_IDLE_MS = 20 * 60 * 1000;              // 空房间/结束后房间�
 const MAX_EVENTS = 80;                            // 单次快照最多携带的事件数
 
 function loadConfig() {
-  const defaults = { port: 8931, host: '0.0.0.0', name: '像素坦克竞技场 · 联机服务器', maxRooms: 30, maxPlayersPerRoom: 8, roomIdleMs: ROOM_IDLE_MS };
+  const defaults = { port: 8931, host: '0.0.0.0', name: '像素坦克竞技场 · 联机服务器', maxRooms: 30, maxPlayersPerRoom: 8, maxSpectatorsPerRoom: 12, roomIdleMs: ROOM_IDLE_MS };
   let file = {};
   try { file = JSON.parse(fs.readFileSync(path.join(__dirname, 'server.config.json'), 'utf8')); } catch (e) { /* 没有配置文件就用默认值 */ }
   const cfg = Object.assign(defaults, file);
   if (process.argv[2]) cfg.port = Number(process.argv[2]) || cfg.port;
   if (process.argv[3]) cfg.host = process.argv[3];
+  // 自检用：用环境变量把空闲回收时间调短，避免测一次要等 20 分钟
+  if (process.env.PTA_ROOM_IDLE_MS) cfg.roomIdleMs = Math.max(100, Number(process.env.PTA_ROOM_IDLE_MS) || 0);
   return cfg;
 }
 
@@ -79,6 +81,23 @@ function roomsPublic() {
 }
 
 const server = http.createServer((req, res) => {
+  try {
+    serveStatic(req, res);
+  } catch (e) {
+    // 畸形 URL（如 /% 的非法百分号编码）会抛 URIError：绝不能让它冒到进程级把服务器打崩
+    try { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('400 Bad Request'); } catch (e2) { /* 连接可能已断开 */ }
+  }
+});
+
+// “绝对不对外”的静态路径：泄露的是仓库历史和服务器细节，不是游戏资源。
+// 注意不要屏蔽 docs/——README 里的截图和 AI 策略说明就放在那儿，是需要公开的。
+const SENSITIVE = /(^|\/)(\.git|\.github|\.vscode|\.idea|node_modules)(\/|$)|(^|\/)(\.gitignore|\.gitattributes|package\.json|package-lock\.json|server\.config\.json)$|\.local\.json$/i;
+function isSensitivePath(rel) {
+  const p = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  return SENSITIVE.test(p);
+}
+
+function serveStatic(req, res) {
   const url = (req.url || '/').split('?')[0];
   if (url === '/api/status') {
     return json(res, 200, {
@@ -88,8 +107,14 @@ const server = http.createServer((req, res) => {
   }
   if (url === '/api/rooms') return json(res, 200, { ok: true, rooms: roomsPublic() });
 
-  let rel = decodeURIComponent(url);
+  let rel;
+  try { rel = decodeURIComponent(url); }
+  catch (e) { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('400 Bad Request'); return; }
   if (rel === '/' || rel === '') rel = '/index.html';
+  if (rel.includes('\0')) { res.writeHead(400); res.end('400 Bad Request'); return; }
+  // 敏感路径不进静态目录：仓库元数据（.git 可还原全部历史、泄露远端地址）、
+  // 服务器配置、CI 与编辑器目录、依赖目录都只 404（不泄露“存在但被拒”这个信息）
+  if (isSensitivePath(rel)) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('404 Not Found'); return; }
   const file = path.normalize(path.join(ROOT, rel));
   if (file !== ROOT && !file.startsWith(ROOT + path.sep)) { res.writeHead(403); res.end('Forbidden'); return; }
   fs.readFile(file, (err, data) => {
@@ -100,7 +125,7 @@ const server = http.createServer((req, res) => {
     });
     res.end(data);
   });
-});
+}
 
 // ------------------------------------------------------------------ 工具
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -154,6 +179,48 @@ const clients = new Map();      // id -> client
 let nextClientId = 1;
 
 function send(client, obj) { if (client && client.ws && !client.ws.closed) client.ws.send(obj); }
+
+// 同一票据（token）的另一条存活连接：立刻下线，腾出座位/房间设置权限。
+// onlyRoom 传入时只处理位于该房间的那条连接（join 场景），否则处理全部（hello 场景）。
+// 返回被踢的旧连接数。
+function kickPreviousConnection(client, token, onlyRoom) {
+  let n = 0;
+  for (const other of clients.values()) {
+    if (other === client || !other.token || other.token !== token) continue;
+    if (onlyRoom && other.roomCode !== onlyRoom) continue;
+    const room = other.roomCode ? rooms.get(other.roomCode) : null;
+    // 房间状态（大厅阶段也好、对局中也好）都要整理：memberIds 里留着已关连接会让
+    // “房间人数”“房主交接”都算错——原来只在 room.state 存在时才处理。
+    if (room) {
+      if (room.state) {
+        const seat = room.seats.find((s) => s.clientId === other.id);
+        if (seat) {
+          // 座位交还给 AI（新连接稍后用同一个 token 坐回来，AI 会被撤掉）
+          seat.clientId = 0;
+          if (!seat.botName) seat.botName = takeOverWithBot(room, seat.tankId);
+        }
+      }
+      room.memberIds = room.memberIds.filter((id) => id !== other.id);
+      if (room.hostId === other.id) {
+        const next = connectedClients(room)[0];
+        room.hostId = next ? next.id : 0;
+        room.hostName = next ? next.name : '';
+      }
+      if (!connectedClients(room).length) { if (!room.emptySince) room.emptySince = Date.now(); }
+      else { room.emptySince = 0; pushRoomInfo(room); }
+    }
+    // 先清状态再关连接：close 回调看到 roomCode 为空就不会再走一次 leaveRoom
+    other.roomCode = null; other.ready = false; other.spectator = false; other.input = null;
+    if (other.ws && !other.ws.closed) {
+      send(other, { t: 'err', msg: '你的账号在另一个窗口重新连接了，这个窗口已断开', fatal: true });
+      other.ws.close(1008);
+    }
+    n++;
+  }
+  if (n) pushRoomList();
+  return n;
+}
+
 function connectedClients(room) {
   const out = [];
   for (const id of room.memberIds) {
@@ -205,7 +272,14 @@ function leaveRoom(client, reason) {
     room.hostId = next ? next.id : 0;
     room.hostName = next ? next.name : '';
   }
-  if (!connectedClients(room).length) { rooms.delete(room.code); pushRoomList(); return; }
+  if (!connectedClients(room).length) {
+    // 空房不立即删除：给断线重连留一段宽限期（对局中尤其重要——单人+AI 刷新页面就该能凭 token 回来）。
+    // 宽限期由主循环统一检查（见 emptySince），过期才删。
+    if (!room.emptySince) room.emptySince = Date.now();
+    pushRoomList();
+    return;
+  }
+  room.emptySince = 0;
   pushRoomInfo(room);
   pushRoomList();
 }
@@ -365,9 +439,13 @@ function simulate(room) {
   const actions = new Array(state.tanks.length);
   const many = state.tanks.length > 60;               // 大场面：机器人分帧思考
   const stride = 3;
+  // 座位索引：每 tick 对每个坦克 find 一遍是 O(n²)，300 辆时很可观。
+  // 每 tick 重建一次 Map 是 O(n)，比 find 便宜得多，也不用担心“座位变了忘了标脏”。
+  const seatByTank = new Map();
+  for (const s of room.seats) if (s.clientId) seatByTank.set(s.tankId, s);
   for (let i = 0; i < state.tanks.length; i++) {
     const t = state.tanks[i];
-    const seat = room.seats.find((s) => s.tankId === t.id && s.clientId);
+    const seat = seatByTank.get(t.id);
     if (seat) {
       const c = clients.get(seat.clientId);
       // 输入超过 2 秒没刷新（切后台 / 网络卡住）就停车，避免坦克带着旧目标一直跑
@@ -496,14 +574,34 @@ setInterval(() => {
       try { sendSnapshot(room); } catch (e) { console.error('[room ' + room.code + '] 快照异常：' + e.message); }
     }
   }
-  // 清理太久没人管的房间
+  // 清理太久没人管的房间 + 空房重连宽限期
   for (const room of rooms.values()) {
+    const emptyMs = now - (room.emptySince || 0);
+    // 空房宽限：对局中给断线玩家留 90 秒重连窗口，普通空房 30 秒
+    const grace = room.phase === 'playing' ? 90 * 1000 : 30 * 1000;
+    if (room.emptySince && connectedClients(room).length === 0 && emptyMs > grace) {
+      if (room.phase === 'playing') room.phase = 'ended';
+      rooms.delete(room.code);
+      pushRoomList();
+      continue;
+    }
+    // 结算后没人回来坐下的房间：30 秒后开始计“空房”，不再等 idle 20 分钟
+    // （否则玩家在结算页挂着不退，房间会一直占着一个名额）
+    if (room.phase === 'ended' && !room.emptySince && connectedClients(room).length === 0) room.emptySince = now;
     const idle = now - room.lastTouch;
+    // 对局中的房间由保活定时器续期；ended 房间要真正按“结束后保留时长”清理
     if (idle > (CFG.roomIdleMs || ROOM_IDLE_MS)) {
-      if (room.phase === 'playing') {
-        broadcast(room, { t: 'err', msg: '房间超时关闭' });
+      // 删房前必须通知房里的人，并清掉每条连接上的房间状态：
+      // 否则客户端收到 fatal 后本地已回大厅，服务端仍认为它在已删除的房间里，
+      // 之后的 create/join 会被 client.roomCode 静默拦住（点“加入房间”永远没反应）。
+      broadcast(room, { t: 'err', msg: '房间长时间无活动，已关闭', fatal: true });
+      for (const id of room.memberIds) {
+        const c = clients.get(id);
+        if (!c) continue;
+        c.roomCode = null; c.ready = false; c.spectator = false; c.input = null;
       }
       rooms.delete(room.code);
+      pushRoomList();
     }
   }
 }, 8);
@@ -527,11 +625,17 @@ function handleMessage(client, text) {
   if (!msg || typeof msg !== 'object') return;
   const room = rooms.get(client.roomCode);
 
+  // 大厅里的聊天、准备、心跳也算“房间活跃”：不能只靠 settings/start 续期，
+  // 否则一屋子人在大厅聊得正欢，20 分钟后房间照样被当空闲回收。
+  if (room && (msg.t === 'ping' || msg.t === 'rooms' || msg.t === 'chat' || msg.t === 'ready')) room.lastTouch = now;
+
   switch (msg.t) {
     case 'hello': {
       client.name = cleanName(msg.name, '玩家' + client.id);
-      client.token = String(msg.token || '').slice(0, 64);
-      send(client, { t: 'welcome', id: client.id, name: client.name, server: CFG.name, version: VERSION, rooms: roomsPublic(), ais: BUILTIN_LIST });
+      // 重连票据：客户端在 sessionStorage 里保存，重连时原样带回来。
+      // 首次握手用客户端生成的票据，之后连接沿用服务端记录的票据（欢迎消息会回带，避免两边不一致）。
+      client.token = String(msg.token || client.token || '').slice(0, 64);
+      send(client, { t: 'welcome', id: client.id, name: client.name, server: CFG.name, version: VERSION, token: client.token, rooms: roomsPublic(), ais: BUILTIN_LIST });
       break;
     }
     case 'ping':
@@ -541,6 +645,8 @@ function handleMessage(client, text) {
       send(client, { t: 'rooms', rooms: roomsPublic() });
       break;
     case 'create': {
+      // 房间可能已被空闲回收：清掉悬空的 roomCode，避免玩家在大厅点“创建”永远没反应
+      if (client.roomCode && !rooms.has(client.roomCode)) client.roomCode = null;
       if (client.roomCode) return;
       if (rooms.size >= CFG.maxRooms) { send(client, { t: 'err', msg: '房间太多了，稍后再试' }); return; }
       const code = newCode();
@@ -548,7 +654,7 @@ function handleMessage(client, text) {
       const room = {
         code, hostId: client.id, hostName: client.name, settings,
         phase: 'lobby', memberIds: [client.id], seats: [], bots: {}, state: null,
-        env: {}, pendingEvents: [], result: null, seq: 0, nextTick: 0, lastStats: 0, lastSnapAt: 0, lastTouch: Date.now(),
+        env: {}, pendingEvents: [], result: null, seq: 0, nextTick: 0, lastStats: 0, lastSnapAt: 0, lastTouch: Date.now(), emptySince: 0,
       };
       rooms.set(code, room);
       client.roomCode = code; client.ready = false;
@@ -557,19 +663,45 @@ function handleMessage(client, text) {
       break;
     }
     case 'join': {
+      if (client.roomCode && !rooms.has(client.roomCode)) client.roomCode = null;
       if (client.roomCode) return;
       const target = rooms.get(String(msg.code || '').toUpperCase());
       if (!target) { send(client, { t: 'err', msg: '房间不存在（代码可能过期了）' }); return; }
-      // 断线重连：凭 token 回到原来的座位（AI 会把坦克交还）
-      if (target.phase === 'playing' && target.state && client.token) {
+      // 观战意图最先解析：带 spectator 的 join 绝不能被“token 恢复”分支抢走座位
+      const wantSpec = !!(msg.spectator || client.spectator);
+      // 先校验再加入：同 token 的旧连接会被踢掉，不占新连接的名额；
+      // 若新连接随后因房间满/已开局被拒，绝不能已经把旧窗口踢下线。
+      const allConnected = connectedClients(target);
+      const humans = allConnected.filter((c) => !c.spectator);
+      const sameToken = (c) => !!(client.token && c.token === client.token);
+      const sameHuman = humans.find(sameToken);
+      const sameSpec = allConnected.find((c) => c.spectator && sameToken(c));
+      const playing = target.phase === 'playing';
+      const canResume = !wantSpec && playing && !!target.state && !!client.token &&
+        target.seats.some((x) => x.token === client.token);
+      const humansAfter = humans.length - (sameHuman ? 1 : 0);
+      const specsAfter = allConnected.filter((c) => c.spectator).length - (sameSpec ? 1 : 0);
+      const full = humansAfter >= Math.min(CFG.maxPlayersPerRoom, target.settings.tankCount);
+      // 观战人数也要有上限：不限制的话一个房间可以无限堆观战连接，快照广播把带宽和内存吃满
+      if (wantSpec && specsAfter >= CFG.maxSpectatorsPerRoom) { send(client, { t: 'err', msg: '观战人数已满' }); return; }
+      if (playing && !wantSpec && !canResume) { send(client, { t: 'err', msg: '这局已经在打了，等结束再来（也可以点“观战”）' }); return; }
+      if (full && !wantSpec && !canResume) { send(client, { t: 'err', msg: '房间满了（也可以观战）' }); return; }
+      // 同一玩家（同 token）在本房间开第二条连接时，旧连接必须先下线：
+      // 否则两条连接都能操控同一辆坦克、都能刷屏，也是“把旧连接留在后台继续输入”的漏洞。
+      if (client.token) kickPreviousConnection(client, client.token, target.code);
+      // 断线重连：凭 token 回到原来的座位（AI 会把坦克交还）。只对非观战连接生效。
+      if (!wantSpec && target.phase === 'playing' && target.state && client.token) {
         const seat = target.seats.find((x) => x.token && x.token === client.token && !x.clientId);
         if (seat) {
           seat.clientId = client.id; seat.botName = '';
+          // 旧房主被同 token 第二连接踢掉后 hostId 会变成 0：坐回来的这连接要接管房主，
+          // 否则对局结束后没人能开始下一局 / 改设置。
+          if (!target.hostId) { target.hostId = client.id; target.hostName = client.name; }
           delete target.bots[seat.tankId];
           delete target.botLast[seat.tankId];
           if (target.memberIds.indexOf(client.id) < 0) target.memberIds.push(client.id);
           client.roomCode = target.code; client.ready = true; client.spectator = false;
-          target.lastTouch = Date.now();
+          target.lastTouch = Date.now(); target.emptySince = 0;
           target.pendingEvents.push({ type: 'netReconnect', name: client.name });
           seatSendStart(client, target, seat);
           pushRoomInfo(target);
@@ -577,12 +709,6 @@ function handleMessage(client, text) {
           return;
         }
       }
-      const wantSpec = !!(msg.spectator || client.spectator);
-      const humans = connectedClients(target).filter((c) => !c.spectator);
-      const playing = target.phase === 'playing';
-      const full = humans.length >= Math.min(CFG.maxPlayersPerRoom, target.settings.tankCount);
-      if (playing && !wantSpec) { send(client, { t: 'err', msg: '这局已经在打了，等结束再来（也可以点“观战”）' }); return; }
-      if (full && !wantSpec) { send(client, { t: 'err', msg: '房间满了（也可以观战）' }); return; }
       // 同名自动加后缀
       const names = connectedClients(target).map((c) => c.name);
       if (names.indexOf(client.name) >= 0) {
@@ -591,7 +717,10 @@ function handleMessage(client, text) {
         client.name = client.name + '·' + n;
       }
       target.memberIds.push(client.id);
-      target.lastTouch = Date.now();
+      // 房主自己的第二个窗口把旧连接踢掉后，房间里可能一个带房主身份的连接都不剩
+      // （极端情况：建房后只开了两个自己的窗口）。新加入的真人补位当房主。
+      if (!wantSpec && !target.hostId) { target.hostId = client.id; target.hostName = client.name; }
+      target.lastTouch = Date.now(); target.emptySince = 0;
       client.roomCode = target.code; client.ready = false; client.spectator = wantSpec;
       // 对局中作为观战者加入：立刻补一份开局镜像（配置 + 地图），后续靠快照
       if (playing && target.state) seatSendStart(client, target, null);
@@ -615,7 +744,7 @@ function handleMessage(client, text) {
       break;
     }
     case 'ready': {
-      if (!room) return;
+      if (!room || client.spectator) return;   // 观战者不参与准备（否则房间面板会出现“观战中 · 已准备”）
       client.ready = !!msg.on;
       pushRoomInfo(room);
       break;
@@ -636,8 +765,8 @@ function handleMessage(client, text) {
         if (src[k] !== undefined) patch[k] = src[k];
       });
       room.settings = sanitizeSettings(Object.assign({}, room.settings, patch));
-      // 已在房间里的人必须都有座位：不能把坦克数量调到比在线玩家还少
-      const need = connectedClients(room).length;
+      // 已在房间里的真人都必须有座位：观战者不占坦克，不计入下限
+      const need = connectedClients(room).filter((c) => !c.spectator).length;
       if (room.settings.tankCount < need) room.settings.tankCount = need;
       pushRoomInfo(room);
       break;
@@ -656,6 +785,7 @@ function handleMessage(client, text) {
     }
     case 'in': {
       if (!room || room.phase !== 'playing') return;
+      if (client.spectator) return;                     // 观战者不操控坦克（防御性双保险：观战连接本来就没有 seat）
       const seat = room.seats.find((s) => s.clientId === client.id);
       if (!seat) return;
       client.input = {
@@ -664,6 +794,9 @@ function handleMessage(client, text) {
         x: typeof msg.x === 'number' && isFinite(msg.x) ? clamp(msg.x, -10000, 10000) : NaN,
         y: typeof msg.y === 'number' && isFinite(msg.y) ? clamp(msg.y, -10000, 10000) : NaN,
         fire: !!msg.fire,
+        // 手机摇杆油门（0..1）：不保存的话服务器永远走桌面鼠标分支，轻推≠低速、
+        // 客户端预测与权威模拟也会持续漂移
+        throttle: (typeof msg.throttle === 'number' && isFinite(msg.throttle)) ? clamp(msg.throttle, 0, 1) : null,
         at: Date.now(),
       };
       break;
@@ -685,6 +818,8 @@ attachWebSocket(server, {
     ws.on('message', (text) => handleMessage(client, text));
     ws.on('close', () => {
       clients.delete(client.id);
+      // 双连接场景：这条连接可能已经被同 token 的新连接顶替（leaveRoom 里已把它踢出房间），
+      // 此时 roomCode 为空，不能再去“离开”一次，否则会把新连接的座位清掉
       if (client.roomCode) leaveRoom(client, 'disconnect');
       pushRoomList();
     });

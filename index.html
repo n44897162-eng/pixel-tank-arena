@@ -13,7 +13,7 @@
   <header class="topbar">
     <div>
       <div class="logo">▦ 像素坦克竞技场</div>
-      <div class="subtitle">AI 策略自动对战 · 1–60 辆坦克 · 随机迷宫 · 子弹反弹 · 随机道具 · 人机对战</div>
+      <div class="subtitle">AI 策略自动对战 · 2–300 辆坦克 · 随机迷宫 · 子弹反弹 · 随机道具 · 人机对战</div>
     </div>
     <div class="topbar-actions">
       <button id="btnRules" class="btn ghost">📖 规则与 API</button>
@@ -166,6 +166,10 @@
           <label class="check tiny"><input id="chkDebug" type="checkbox"> 调试图层</label>
         </h3>
         <div id="inspectorBody" class="inspector"></div>
+      </div>
+      <div class="panel side-panel" id="sideItems">
+        <h3>道具图鉴 <span class="hint">每 3 秒尝试刷新 · 存在 25 秒</span></h3>
+        <div id="itemLegend" class="item-legend"></div>
       </div>
     </aside>
   </div>

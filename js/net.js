@@ -52,6 +52,7 @@
     } catch (e) { return 't' + Date.now().toString(36); }
   })();
   let reconnectTries = 0;
+  let reconnectTimer = 0;   // 退避重连的定时器：离开对局/连接恢复时要清掉，否则会“偷偷连回去”
   let wantReconnect = false;
   let reconnectCode = '';
   let leavingNow = false;
@@ -174,6 +175,8 @@
 
   function disconnect() {
     leavingNow = true;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = 0; }
+    wantReconnect = false; reconnectTries = 0; reconnectCode = '';
     if (ws) { try { ws.close(); } catch (e) {} }
     ws = null; connected = false; room = null; roomCode = '';
     setStatus('未连接', '');
@@ -194,9 +197,15 @@
     }
     reconnectTries++;
     updateHint();
-    setTimeout(() => {
+    // 退避上限：700ms × 次数会长到 4.2 秒，玩家体感是“卡住不动”，封顶 3 秒
+    const delay = Math.min(700 * reconnectTries, 3000);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = 0;
+      // 已经离开对战（点返回/结算后回大厅）就不要再偷偷连回去
+      if (leavingNow) return;
       if (battle || reconnectCode) { wantReconnect = true; connect(); }
-    }, 700 * reconnectTries);
+    }, delay);
   }
 
   function send(obj) {
@@ -438,6 +447,16 @@
         }
         inviteAuto = '';
         if (pendingJoin) pendingJoin = '';
+        if (msg.fatal) {          // 服务器把房间关了 / 同账号在别处登录：必须退出，且不能再自动重连
+          reconnectTries = 0; wantReconnect = false; reconnectCode = '';
+          if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = 0; }
+          const b = battle; battle = null;
+          if (b && b.interpTimer) { clearInterval(b.interpTimer); b.interpTimer = 0; }
+          try { App.internal.endBattle(); } catch (e) {}
+          try { App.internal.switchView('lobby'); } catch (e) {}
+          room = null; roomCode = '';
+          updateUi();
+        }
         toast(text, 'err');
         break;
       }
@@ -501,6 +520,7 @@
     leavingNow = false;
     wantReconnect = false;
     reconnectTries = 0;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = 0; }
     inviteAuto = '';
     if (battle) {
       if (battle.interpTimer) { clearInterval(battle.interpTimer); battle.interpTimer = 0; }
@@ -608,11 +628,33 @@
     const st = b.state;
     st.tick = s.tick; st.round = s.round; st.roundTime = s.roundTime; st.phase = s.phase;
     st.time = s.time;
-    st.zone = s.zone ? (s.zone[2] == null
+    // 倒计时类的显示值以“本快照的原始值”为基准，由 interpolate 按 age 重建；
+    // 存一份原始基准，避免对已扣减的镜像重复扣（表现就是倒计时随刷新频率加速）
+    // zone[2] 为 null 只代表“本 tick 没有下一圈倒计时”：必须区分“playing 且已收完”
+    // 与“roundEnd/ended”（服务端 zoneNextIn 在非 playing 也返回 null）。
+    // 否则回合结束的 2.5 秒里客户端会把熔岩铺满整张图。
+    const zoneDone = s.zone && s.zone[2] == null && s.phase === 'playing';
+    st.zone = s.zone ? (zoneDone
       ? { level: s.zone[1], maxLevel: s.zone[1], startAt: 0, interval: 0, timer: 0, done: true }
-      : { level: s.zone[0], maxLevel: s.zone[1], startAt: 0, interval: s.zone[2], timer: 0 }) : null;
+      : { level: s.zone[0], maxLevel: s.zone[1], startAt: 0, interval: s.zone[2] || 0, timer: 0, done: false }) : null;
     st.sudden = s.sudden ? { left: s.sudden[0], nextDrain: s.sudden[1], drainEvery: 5 } : null;
     st.solo = s.solo == null ? null : s.solo;
+    // 先重建道具/激光镜像，再从“新”镜像取基准。
+    // 旧实现先取基准再替换数组，基准里装的是上一帧的 items/beams，倒计时会整体错一格
+    // （道具消失时还能残留一个不存在的倒计时）。
+    st.bullets = (s.bullets || []).map((r) => ({
+      id: r[0], owner: r[1], x: r[2], y: r[3], angle: r[4],
+      kind: r[5] === 2 ? 'missile' : r[5] === 1 ? 'big' : 'bullet',
+      big: r[5] === 1, ghost: !!r[6],
+    }));
+    st.items = (s.items || []).map((r) => ({ type: r[0], x: r[1], y: r[2], id: r[3], ttl: r[4] }));
+    st.beams = (s.beams || []).map((r) => ({ owner: r[0], ttl: r[1], maxTtl: 0.3, points: (r[2] || []).map((p) => ({ x: p[0], y: p[1] })) }));
+    st._countersBase = {
+      rx: performance.now(),
+      suddenLeft: st.sudden ? s.sudden[0] : null,
+      items: st.items.map((it) => ({ id: it.id, ttl: it.ttl })),
+      beams: st.beams.map((bm, i) => ({ i, ttl: bm.ttl })),
+    };
     // 离散状态（位置由 beforeDraw 插值）
     for (const row of s.tanks || []) {
       const t = st.byId[row[0]];
@@ -627,13 +669,6 @@
       if (row[5] & 16) ef.speed = 1;
       t.effects = ef;
     }
-    st.bullets = (s.bullets || []).map((r) => ({
-      id: r[0], owner: r[1], x: r[2], y: r[3], angle: r[4],
-      kind: r[5] === 2 ? 'missile' : r[5] === 1 ? 'big' : 'bullet',
-      big: r[5] === 1, ghost: !!r[6],
-    }));
-    st.items = (s.items || []).map((r) => ({ type: r[0], x: r[1], y: r[2], id: r[3], ttl: r[4] }));
-    st.beams = (s.beams || []).map((r) => ({ owner: r[0], ttl: r[1], maxTtl: 0.3, points: (r[2] || []).map((p) => ({ x: p[0], y: p[1] })) }));
     st.events = s.ev || [];
     if (st.events.length) {
       for (const ev of st.events) {
@@ -686,11 +721,20 @@
         bu.y = r1[3] + (r2b[3] - r1[3]) * alpha;
       }
     }
-    // 时间类倒计时用“最新快照 - 流逝”近似，避免等到下一帧才动；熔岩倒计时以快照里的“距下一圈”为准
+    // 时间类倒计时：以最新快照里的原始值为基准、按“距快照的秒数”重建显示值。
+    // 不能在镜像上累减——插值定时器(30Hz)和绘制帧都会调用这里，重复扣会让倒计时随帧率加速。
     const age = (now - snaps[snaps.length - 1].rx) / 1000;
-    if (st.sudden) st.sudden.left = Math.max(0, st.sudden.left - age);
-    for (const it of st.items) it.ttl = Math.max(0, it.ttl - age);
-    for (const bm of st.beams) bm.ttl = Math.max(0, bm.ttl - age);
+    const base = st._countersBase;
+    if (st.sudden && base && base.suddenLeft != null) st.sudden.left = Math.max(0, base.suddenLeft - age);
+    if (base) {
+      for (const it of st.items) {
+        const b0 = base.items.find((x) => x.id === it.id);
+        if (b0) it.ttl = Math.max(0, b0.ttl - age);
+      }
+      for (let i = 0; i < st.beams.length && i < base.beams.length; i++) {
+        st.beams[i].ttl = Math.max(0, base.beams[i].ttl - age);
+      }
+    }
     // 本地玩家预测：画面延迟 107ms，但自己的坦克要立刻响应
     if (b.humanId) {
       const lt = st.byId[b.humanId];
@@ -890,6 +934,8 @@
 
   function leaveBattle() {
     leavingNow = true;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = 0; }
+    wantReconnect = false; reconnectTries = 0;
     send({ t: 'leave' });
     if (inputTimer) { clearInterval(inputTimer); inputTimer = 0; }
     const b = battle;
@@ -904,12 +950,16 @@
 
   function backToRoom() {
     leavingNow = true;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = 0; }
+    wantReconnect = false; reconnectTries = 0;
     if (inputTimer) { clearInterval(inputTimer); inputTimer = 0; }
     if (battle && battle.interpTimer) clearInterval(battle.interpTimer);
     battle = null;
     try { App.internal.endBattle(); } catch (e) {}
     try { App.internal.switchView('lobby'); } catch (e) {}
     openModal();
+    // 回到房间不是“离开”：连接和座位都保留，恢复自动重连开关
+    leavingNow = false;
   }
 
   function again() {

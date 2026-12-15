@@ -62,7 +62,8 @@ has('一格 32 像素'); has('小 19×11、中 25×15、大 31×19'); has('墙�
 check(E.MAX_TANKS === 300 && new RegExp('2～' + E.MAX_TANKS + ' 辆').test(doc), `文档应写明最多 ${E.MAX_TANKS} 辆`);
 has(`离开锚点 ${P.idleRadius} 像素`);
 has(`原地不动满 ${P.idleWarn} 秒`);
-has(`原地不动满 ${P.idleBurn} 秒`);
+has(`满 ${P.idleBurn} 秒开始累计`);
+has(`第一次扣血发生在第 ${P.idleBurn + P.idlePeriod} 秒`);
 has(`每 ${P.idlePeriod} 秒失去 1 点生命`);
 has(`安全区面积不足地图 40%`);
 has(`不足地图 42%`);
@@ -151,7 +152,9 @@ check(zoneFields.length >= 9, 'world.zone 字段表看起来太短：' + zoneFie
 check(enemyFields.length >= 10, 'world.enemies 字段表看起来太短：' + enemyFields.length);
 check(bulletFields.length >= 10, 'world.bullets 字段表看起来太短：' + bulletFields.length);
 check(itemFields.length >= 6, 'world.items 字段表看起来太短：' + itemFields.length);
-check(standFields.length >= 12, 'world.standings 字段表看起来太短：' + standFields.length);
+// world.standings 是给策略看的“战况摘要”（id/name/author/kills/deaths/score/hp/alive），
+// 不是结算页的完整排行；下限按摘要字段数算
+check(standFields.length >= 5, 'world.standings 字段表看起来太短：' + standFields.length);
 
 // ---------------------------------------------------------------- 3. api
 console.log('[3] api 名称（文档与代码双向一致）');

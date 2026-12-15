@@ -26,12 +26,25 @@ function createTankRenderer(opts) {
   let mmLayer = null, mmRef = null, mmSig = '', mmW = 0, mmH = 0;
   let cssW = 0, cssH = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
 
+  // 系统的“减少动态效果”偏好：只影响屏幕抖动这类纯装饰动画
+  let _reduceMotion = null;
+  function reduceMotion() {
+    if (_reduceMotion === null) {
+      _reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    }
+    return _reduceMotion;
+  }
+
   function resize() {
     // 用 clientWidth/clientHeight：它们在 CSS 旋转（手机强制横屏）时仍是布局尺寸，
     // 而 getBoundingClientRect() 会返回旋转后的外接矩形（宽高互换）。
     const rect = canvas.getBoundingClientRect();
-    cssW = Math.max(1, Math.round(canvas.clientWidth || rect.width));
-    cssH = Math.max(1, Math.round(canvas.clientHeight || rect.height));
+    const cw = canvas.clientWidth || rect.width, ch = canvas.clientHeight || rect.height;
+    // 容器隐藏（切回大厅/抽屉收起）时尺寸是 0：此时不能把画布写成 1x1，
+    // 否则下一次进入对局前会有一帧用 1px 画布渲染（手机上表现为闪一下再恢复）。
+    if (cw < 2 || ch < 2) return;
+    cssW = Math.round(cw);
+    cssH = Math.round(ch);
     dpr = Math.min((cssW <= 900 || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches)) ? 3 : 2, window.devicePixelRatio || 1);
     const w = Math.round(cssW * dpr), h = Math.round(cssH * dpr);
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
@@ -90,17 +103,24 @@ function createTankRenderer(opts) {
   }
 
   // ------------------------------------------------------------ 粒子
+  // 300 辆坦克同时爆炸时一帧能产生几千个粒子：到上限就直接丢弃新粒子（O(1)），
+  // 而不是先 push 再 splice 老粒子——后者每帧都要搬动整个数组，反而更慢。
+  const MAX_PARTICLES = 900;
+  function pushParticle(p) {
+    if (particles.length >= MAX_PARTICLES) return;
+    particles.push(p);
+  }
   function px(x, y, vx, vy, life, color, size) {
-    particles.push({ k: 'px', x, y, vx, vy, life, max: life, c: color, s: size || 2 });
+    pushParticle({ k: 'px', x, y, vx, vy, life, max: life, c: color, s: size || 2 });
   }
   function ring(x, y, r0, r1, life, color, width) {
-    particles.push({ k: 'ring', x, y, r0, r1, life, max: life, c: color, w: width || 1 });
+    pushParticle({ k: 'ring', x, y, r0, r1, life, max: life, c: color, w: width || 1 });
   }
   function disc(x, y, r, life, color) {
-    particles.push({ k: 'disc', x, y, r, life, max: life, c: color });
+    pushParticle({ k: 'disc', x, y, r, life, max: life, c: color });
   }
   function flash(x, y, angle) {
-    particles.push({ k: 'flash', x, y, a: angle, life: 0.1, max: 0.1 });
+    pushParticle({ k: 'flash', x, y, a: angle, life: 0.1, max: 0.1 });
   }
 
   function handleEvents(events) {
@@ -153,7 +173,7 @@ function createTankRenderer(opts) {
           ring(ev.x, ev.y, 2, 14, 0.4, '#ffffff', 1);
           break;
         case 'zone':   // 熔岩圈向里收了一圈
-          particles.push({ k: 'flood', level: ev.level, life: 0.6, max: 0.6 });
+          pushParticle({ k: 'flood', level: ev.level, life: 0.6, max: 0.6 });
           shake = Math.max(shake, 2.5);
           break;
         case 'idleWarn':   // 原地不动太久的警告
@@ -205,7 +225,6 @@ function createTankRenderer(opts) {
         p.vx *= drag; p.vy *= drag;
       }
     }
-    if (particles.length > 900) particles.splice(0, particles.length - 900);
   }
 
   // ------------------------------------------------------------ 熔岩圈
@@ -482,9 +501,10 @@ function createTankRenderer(opts) {
 
     g.restore();
 
-    // 放大到显示画布
-    const sx = shake > 0 ? (Math.random() - 0.5) * shake * 2 : 0;
-    const sy = shake > 0 ? (Math.random() - 0.5) * shake * 2 : 0;
+    // 放大到显示画布。屏幕抖动对前庭敏感用户不友好：系统开了“减少动态效果”时直接关掉
+    const sh = reduceMotion() ? 0 : shake;
+    const sx = sh > 0 ? (Math.random() - 0.5) * sh * 2 : 0;
+    const sy = sh > 0 ? (Math.random() - 0.5) * sh * 2 : 0;
     ctx.drawImage(buffer, ox + sx, oy + sy, buffer.width * scale, buffer.height * scale);
 
     if (selfId != null) drawMinimap(state);
@@ -567,15 +587,20 @@ function createTankRenderer(opts) {
     g.stroke();
   }
 
+  let _labelFont = '';   // 字号在整帧里几乎不变：300 辆时逐个拼接 font 字符串是明显的浪费
   function drawScreenLabel(lb) {
     // 字号随地图缩放走，但比世界层更克制（手机上 6–7px 屏幕像素，dpr 3 下依然清楚），避免遮住坦克
     const fs = Math.max(6, Math.min(10, Math.round(7 * scale)));
     const sx = ox + (M + lb.x) * scale;
     const sy = oy + (M + lb.y) * scale;
-    ctx.font = 'bold ' + fs + 'px "Microsoft YaHei", "PingFang SC", sans-serif';
+    const font = 'bold ' + fs + 'px "Microsoft YaHei", "PingFang SC", sans-serif';
+    if (font !== _labelFont) {
+      _labelFont = font;
+      ctx.font = font;
+      ctx.lineWidth = Math.max(2, Math.round(fs * 0.34));
+    }
     ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
     ctx.lineJoin = 'round';
-    ctx.lineWidth = Math.max(2, Math.round(fs * 0.34));
     // 透明底：只描一圈深色边，保证在浅色/深色地图上都看得清
     ctx.strokeStyle = 'rgba(4,6,12,0.72)';
     ctx.strokeText(lb.text, sx, sy);

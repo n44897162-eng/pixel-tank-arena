@@ -59,15 +59,36 @@
       '    } else if (m.t === "round") {\n' +
       '      if (ctx) { R.setMap(ctx, mapForRound(m.round)); ctx.debug.length = 0; }\n' +
       '      callStart();\n' +
+      '    } else if (m.t === "check") {\n' +
+      '      // 策略检查/导入：只在 Worker 里编译执行，第三方文件的顶层代码冻不住页面\n' +
+      '      if (m.builtin) {\n' +
+      '        // 注册式文件顶层是 TankArena.builtin(...)，不是策略函数体：先收集再检查，不能先走 R.compile\n' +
+      '        let captured = null;\n' +
+      '        const collector = { builtin(meta, fn) { captured = { meta: meta || {}, code: R.fnBody(fn) }; },\n' +
+      '          register(meta, fn) { captured = { meta: meta || {}, code: R.fnBody(fn) }; } };\n' +
+      '        try {\n' +
+      '          new Function("TankArena", "module", "exports", "require", "window", "global", "document",\n' +
+      '            \'"use strict";\\n\' + m.code)(collector, undefined, undefined, undefined, undefined, undefined);\n' +
+      '        } catch (e) {\n' +
+      '          self.postMessage({ t: "checkResult", id: m.id, ok: false, error: String((e && e.message) || e) });\n' +
+      '          return;\n' +
+      '        }\n' +
+      '        if (!captured) { self.postMessage({ t: "checkResult", id: m.id, ok: false, error: "文件中没有 TankArena.builtin(...) 调用" }); return; }\n' +
+      '        self.postMessage({ t: "checkResult", id: m.id, ok: true, meta: captured.meta, code: captured.code });\n' +
+      '        return;\n' +
+      '      }\n' +
+      '      const res = R.compile(m.code, function (s) { return new Function("console", s)(R.makeConsoleStub(null)); });\n' +
+      '      if (!res.ok) { self.postMessage({ t: "checkResult", id: m.id, ok: false, error: res.error }); return; }\n' +
+      '      self.postMessage({ t: "checkResult", id: m.id, ok: true });\n' +
       '    } else if (m.t === "tick") {\n' +
-      '      if (!lib) { self.postMessage({ t: "action", action: null, debug: [], logs: [] }); return; }\n' +
+      '      if (!lib) { self.postMessage({ t: "action", seq: m.seq, action: null, debug: [], logs: [] }); return; }\n' +
       '      ctx.debugOn = !!m.debug;\n' +
       '      R.prepareTick(ctx, m.view.me, m.view.world);\n' +
       '      const world = R.buildWorld(ctx, m.view);\n' +
       '      let action = null, err = null;\n' +
       '      try { action = lib.onTick(m.view.me, world, api) || null; }\n' +
       '      catch (e) { err = String((e && e.message) || e); }\n' +
-      '      self.postMessage({ t: "action", action: action, err: err,\n' +
+      '      self.postMessage({ t: "action", seq: m.seq, action: action, err: err,\n' +
       '        debug: ctx.debugOn ? ctx.debug.slice(0, 200) : [], logs: ctx.logs.slice(-8) });\n' +
       '    }\n' +
       '  } catch (e) {\n' +
@@ -92,6 +113,7 @@
       this.lastLogs = [];
       this.dead = false;
       this.pending = null;
+      this.nextSeq = 1;      // tick 请求序号：超时后迟到的旧响应必须与当前请求对得上才生效
       this.timer = 0;
       this.worker = new Worker(workerUrl());
       this.worker.onmessage = (ev) => this._onMessage(ev.data);
@@ -136,13 +158,15 @@
     /** 发送一个 tick 的观测，返回 Promise<action|null> */
     think(view, debug) {
       if (this.dead || this.status !== '就绪') return Promise.resolve(null);
+      const seq = this.nextSeq++;
       return new Promise((resolve) => {
-        this.pending = { resolve };
+        this.pending = { resolve, seq };
         this.timer = setTimeout(() => {
           this.timeouts++;
           this.timeoutStreak++;
           const p = this.pending;
           this.pending = null;
+          this.timer = 0;
           // 标签页在后台时定时器会被浏览器节流，一到 150ms 就杀策略会误伤整场；
           // 另外偶发的一次卡顿也不该直接停用，连续 3 次（约 450ms）才算死循环。
           if (p && (this.timeoutStreak < 3 || (typeof document !== 'undefined' && document.hidden))) {
@@ -152,13 +176,16 @@
           if (p) p.resolve(null);
           this.fail('onTick 连续超时 ' + THINK_TIMEOUT + 'ms × 3（疑似死循环或计算量过大），策略已终止');
         }, THINK_TIMEOUT);
-        this.worker.postMessage({ t: 'tick', view, debug: !!debug });
+        this.worker.postMessage({ t: 'tick', seq, view, debug: !!debug });
       });
     }
 
     _settle(m) {
-      if (!this.pending) return;
+      // 响应必须对应当前未完成的请求：超时后迟到的旧响应直接丢弃，
+      // 否则旧帧的动作会用到新帧的游戏状态上，还会把连续超时计数错误清零
+      if (!this.pending || m.seq !== this.pending.seq) return;
       clearTimeout(this.timer);
+      this.timer = 0;
       const p = this.pending;
       this.pending = null;
       if (m.err) {
@@ -241,6 +268,46 @@
     return ENGINE.buildRoundMap(cfg.matchSeed, cfg.cols, cfg.rows, cfg.round || 1, cfg.maze);
   }
 
+  // ---------------------------------------------------------- 策略检查 Worker
+  // 编辑器「检查」与文件导入共用：编译/执行都在独立线程，带硬超时。
+  // 每次检查用完即弃（terminate），第三方代码不可能留下后台任务。
+  const CHECK_TIMEOUT = 2000;
+  function createCheck() {
+    if (typeof Worker === 'undefined') return null;
+    const worker = new Worker(workerUrl());
+    let id = 0;
+    const jobs = new Map();
+    worker.onmessage = (ev) => {
+      const m = ev.data;
+      if (m.t !== 'checkResult') return;
+      const job = jobs.get(m.id);
+      if (!job) return;
+      clearTimeout(job.timer);
+      jobs.delete(m.id);
+      job.resolve(m.ok ? { ok: true, meta: m.meta, code: m.code } : { ok: false, error: m.error });
+    };
+    worker.onerror = () => {
+      for (const [, job] of jobs) { clearTimeout(job.timer); job.resolve({ ok: false, error: '检查线程异常终止' }); }
+      jobs.clear();
+    };
+    const run = (payload) => new Promise((resolve) => {
+      const mid = ++id;
+      const timer = setTimeout(() => {
+        jobs.delete(mid);
+        resolve({ ok: false, error: '检查超时（' + (CHECK_TIMEOUT / 1000) + ' 秒）：代码里可能有死循环' });
+      }, CHECK_TIMEOUT);
+      jobs.set(mid, { resolve, timer });
+      worker.postMessage(Object.assign({ t: 'check', id: mid }, payload));
+    });
+    return {
+      /** 编译一段策略代码（不执行注册式包装），返回 Promise<{ok, error?}> */
+      compile(code) { return run({ code, builtin: false }); },
+      /** 执行 TankArena.builtin(...) 包装文件并取回策略体，返回 Promise<{ok, meta, code}> */
+      runBuiltin(text) { return run({ code: text, builtin: true }); },
+      dispose() { try { worker.terminate(); } catch (e) { /* ignore */ } },
+    };
+  }
+
   /**
    * 为一场对局创建全部大脑。
    * cfgs: [{ name, code, brainSeed }]，顺序与 state.tanks 一致
@@ -259,5 +326,17 @@
     });
   }
 
-  window.TankBrains = { createBrains, setEngine, THINK_TIMEOUT, BrainWorker, BrainLocal };
+  window.TankBrains = { createBrains, setEngine, THINK_TIMEOUT, BrainWorker, BrainLocal, createCheck };
+
+  // runtime.compile 的异步包装：优先走检查 Worker（可超时、不冻页面），
+  // Worker 不可用时退回主线程同步编译（与旧行为一致）。
+  // 注意：createTankRuntime() 每次调用返回独立实例，所以这里不能挂在自用实例上，
+  // 必须放到原型可达的公共位置，让 app.js 等其他实例也能拿到。
+  function compileAsync(code) {
+    const c = createCheck();
+    if (!c) return Promise.resolve(R.compile(code));
+    return c.compile(code).then((r) => { c.dispose(); return r; }, () => ({ ok: false, error: '检查线程异常' }));
+  }
+  R.compileAsync = compileAsync;
+  window.TankBrains.compileAsync = compileAsync;
 })();

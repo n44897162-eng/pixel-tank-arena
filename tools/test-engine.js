@@ -255,7 +255,7 @@ console.log('[8] 罚站规则');
   check(a.selfKills === 0 && state.tanks.every(t => t.kills === 0), '罚站烧毁不算自灭，也不给任何人记击杀');
   check(cHits === 0 && c.deaths === 0, `一直在走的 C 不应被罚站规则伤害，受击 ${cHits} 次`);
   check(aRespawn === 1 && a.alive, `限时混战中 A 被烧毁后应复活，复活 ${aRespawn} 次`);
-  check(Math.abs(idleLefts[0] - 8) < 0.04 && Math.abs(idleLefts[150] - 3) < 0.04 && idleLefts[240] === 0, `me.idleLeft 应为 8 → 3 → 0，实际 ${JSON.stringify(idleLefts)}`);
+  check(Math.abs(idleLefts[0] - 10) < 0.04 && Math.abs(idleLefts[150] - 5) < 0.04 && Math.abs(idleLefts[240] - 2) < 0.04, `me.idleLeft 应为 10 → 5 → 2（距第一次掉血），实际 ${JSON.stringify(idleLefts)}`);
   check(c.idle < 3, `走动的坦克 idle 应很短，实际 ${c.idle.toFixed(2)}s`);
   console.log(`  A/B 在 ${hitTimes.a.map(v => v.toFixed(0)).join('/')} 秒掉血并于 ${aDeath && aDeath.toFixed(0)} 秒烧毁；C 全程移动，受罚 0 次，最长静止 ${c.idle.toFixed(2)}s`);
 }
@@ -308,7 +308,12 @@ console.log('[10] 换图后 api 使用新迷宫');
       if (api.canMove(cx, cy, dir) !== E.helpers.cellOpen(mapB, cx, cy, dir)) mismatches++;
       if (api.canMove(cx, cy, dir) !== E.helpers.cellOpen(mapA, cx, cy, dir)) staleWalls++;
     }
-    check(api.map.walls === mapB.walls, '第 ' + round + ' 回合：api.map.walls 应是新迷宫的墙');
+    // 策略拿到的墙是副本（防止策略改写引擎地图），所以比内容而不是比引用，
+    // 同时验证“副本”这件事本身：改副本不能影响引擎地图
+    const wallsSame = api.map.walls.length === mapB.walls.length &&
+      api.map.walls.every((w, i) => w.x === mapB.walls[i].x && w.y === mapB.walls[i].y && w.w === mapB.walls[i].w && w.h === mapB.walls[i].h);
+    check(wallsSame, '第 ' + round + ' 回合：api.map.walls 应是新迷宫的墙');
+    check(api.map.walls !== mapB.walls, '第 ' + round + ' 回合：api.map.walls 不应与引擎地图共用数组（策略可写会污染引擎）');
     // 在新迷宫里任意取两点寻路：路径上每一步都必须在新迷宫里是通的
     for (let k = 0; k < 40; k++) {
       const x1 = ((k * 7) % cols) * E.CELL + 16, y1 = ((k * 5) % rows) * E.CELL + 16;
@@ -474,7 +479,118 @@ console.log('[13] 无限积分模式规则');
   v.tanks[1].alive = false; v.tanks[1].hp = 0;
   E.step(v, null);
   check(v.phase === 'roundEnd' && E.scoreOf(v, v.tanks[0]) === 1, '淘汰赛规则未被改动（独存立即结束、+1 分）');
-  console.log('  击杀 +1、独存 5 秒结算、自动下一局与分数上限都正常，淘汰赛行为不变');
+
+  // 无限积分的决胜时刻：没有 45 秒上限，靠每 5 秒掉血 + 独存 5 秒收敛
+  const sd = E.createMatch({ mode: 'score', mapSize: 'medium', seed: 88, roundTime: 20, lava: true, items: false, tanks: [{ name: 'A' }, { name: 'B' }] });
+  sd.zone.level = sd.zone.maxLevel - 1; sd.zone.timer = sd.zone.interval; sd.roundTime = sd.zone.startAt;
+  E.step(sd, null);
+  check(!!sd.sudden && sd.map.open, `无限积分：熔岩收完应进入决胜时刻（sudden=${!!sd.sudden}, open=${sd.map.open}）`);
+  sd.sudden.left = 0.05;
+  run(sd, 2);
+  check(sd.phase === 'playing' && sd.sudden.left === 0, `无限积分：决胜时刻超过 45 秒也不结束，直到只剩 1 人（实际 ${sd.phase}, left=${sd.sudden.left}）`);
+  sd.tanks[1].alive = false; sd.tanks[1].hp = 0;
+  run(sd, 5.2);
+  check(sd.phase === 'roundEnd', `无限积分：独存 5 秒后才结束本局（实际 ${sd.phase}）`);
+  console.log('  击杀 +1、独存 5 秒结算、自动下一局与分数上限都正常，淘汰赛行为不变；决胜时刻无 45 秒上限');
+}
+
+// 14) 子弹不得穿越内墙（隔墙伤害回归）
+console.log('[14] 子弹扫掠碰撞（4px 薄墙能挡住普通弹，不再被推到墙背面）');
+{
+  // 摆位：A(116.5,16) 朝右，墙 {x:126,y:-2,w:4,h:36}，B(137,16) 在墙后
+  const st = E.createMatch({ seed: 1, mapSize: 'medium', mode: 'arena', duration: 60, lava: false, items: false, tanks: [{ name: 'A' }, { name: 'B' }] });
+  const wall = st.map.walls.find((w) => Math.abs(w.x - 126) < 1 && w.w === 4 && w.y <= 16 && w.y + w.h >= 16);
+  check(!!wall, '测试地图应含 x=126 的竖直内墙（摆位依赖它）');
+  if (wall) {
+    const A = st.tanks[0], B = st.tanks[1];
+    A.x = 116.5; A.y = 16; A.angle = 0; A.protect = 0; A.cooldown = 0;
+    B.x = 137; B.y = 16; B.angle = Math.PI;
+    let bouncedAt = null, hitB = false;
+    for (let k = 0; k < 6 && !hitB; k++) {
+      E.step(st, [{ move: 0, turn: 0, fire: k === 0 }, { move: 0, turn: 0, fire: false }]);
+      for (const ev of st.events) {
+        if (ev.type === 'bounce' && bouncedAt === null) bouncedAt = ev.x;
+        if (ev.type === 'hit' && ev.tankId === B.id) hitB = true;
+      }
+    }
+    check(!hitB && B.hp === 3, `隔墙伤害仍存在：B 被墙后的子弹命中（hp=${B.hp}）`);
+    check(bouncedAt !== null && bouncedAt < wall.x, `子弹应在墙面 x=${wall.x} 之前反弹，实际 ${bouncedAt && bouncedAt.toFixed(1)}`);
+    console.log(`  反弹位置 x=${bouncedAt && bouncedAt.toFixed(1)}，墙后目标 hp=${B.hp} ✓`);
+  }
+}
+
+// 15) 车体分离：拥挤对局中任意两辆存活坦克间距不得低于 2×半径 − 0.5px 容差
+console.log('[15] 车体分离（多轮迭代，密集时不再叠车）');
+{
+  const state = E.createMatch({ seed: 1, mapSize: 'medium', mode: 'arena', duration: 30, lava: false, items: false,
+    tanks: Array.from({ length: 80 }, (_, i) => ({ name: 'T' + i })) });
+  const rng = E.makeRng(2);
+  let minDist = Infinity;
+  for (let k = 0; k < 600 && !state.over; k++) {
+    E.step(state, state.tanks.map(() => ({ move: rng() < 0.85 ? 1 : -1, turn: (rng() - 0.5) * 2, fire: false })));
+    for (const t of state.tanks) if (t.alive) t.idle = 0;
+    for (let i = 0; i < state.tanks.length; i++) {
+      const a = state.tanks[i];
+      if (!a.alive) continue;
+      for (let j = i + 1; j < state.tanks.length; j++) {
+        const b = state.tanks[j];
+        if (!b.alive) continue;
+        const d = Math.hypot(b.x - a.x, b.y - a.y);
+        if (d < minDist) minDist = d;
+      }
+    }
+  }
+  const need = E.PHYS.tankRadius * 2;
+  check(minDist >= need - 0.5, `坦克中心距最低 ${minDist.toFixed(2)}px，低于要求的 ${need}px（容差 0.5px）`);
+  console.log(`  80 辆 600 tick 最小中心距 ${minDist.toFixed(2)}px（要求 ≥ ${(need - 0.5).toFixed(1)}px）✓`);
+
+  // 8 辆完全重合（同一点）：确定性轮转方向应让它们在约 0.3 秒内散开
+  const ov = E.createMatch({ seed: 3, mapSize: 'medium', mode: 'arena', duration: 30, lava: false, items: false,
+    tanks: Array.from({ length: 8 }, (_, i) => ({ name: 'O' + i })) });
+  E.openWalls(ov.map);   // 排除墙体阻挡，只测车体分离本身
+  const ox = ov.map.width / 2, oy = ov.map.height / 2;
+  for (const t of ov.tanks) { t.x = ox; t.y = oy; t.hasAnchor = false; }
+  for (let k = 0; k < 10; k++) {
+    E.step(ov, ov.tanks.map(() => ({ move: 0, turn: 0, fire: false })));
+    for (const t of ov.tanks) t.idle = 0;
+  }
+  let minOverlap = Infinity;
+  for (let i = 0; i < ov.tanks.length; i++) for (let j = i + 1; j < ov.tanks.length; j++) {
+    const d = Math.hypot(ov.tanks[j].x - ov.tanks[i].x, ov.tanks[j].y - ov.tanks[i].y);
+    if (d < minOverlap) minOverlap = d;
+  }
+  check(minOverlap >= need - 0.5, `8 辆同点坦克 10 tick 后最小中心距 ${minOverlap.toFixed(2)}px，低于 ${need}px`);
+  console.log(`  8 辆完全重合 10 tick 后最小中心距 ${minOverlap.toFixed(2)}px ✓`);
+}
+
+// 16) 回合结束后的在途子弹（设计机制，留档）：roundEnd 的 2.5 秒里子弹继续飞行并正常结算
+console.log('[16] 回合末在途子弹（设计机制：先颁奖、子弹继续飞、伤害照常计分）');
+{
+  const st = E.createMatch({ seed: 42, mapSize: 'medium', mode: 'survival', rounds: 1, roundTime: 60, lava: false, items: false,
+    tanks: [{ name: 'A' }, { name: 'B' }] });
+  const A = st.tanks[0], B = st.tanks[1];
+  // 摆好一条通路：A 朝右开火打 B（不依赖随机地图里有没有直线走廊，直接用 castBullet 验证子弹在飞）
+  A.protect = 0; B.protect = 0;
+  // 让回合立刻结束（B 阵亡会触发 endRound，但我们需要子弹在场——改用时间到触发 endRound）
+  A.x = st.map.width / 2; A.y = st.map.height / 2;
+  B.x = st.map.width / 2 - 40; B.y = st.map.height / 2; B.angle = 0;   // A 在 B 的正右侧，B 朝右打 A
+  // 先开一枪（B 打 A），再把回合时间拨到结束
+  E.step(st, [null, { move: 0, turn: 0, fire: true }]);
+  check(st.bullets.length > 0, '回合结束前应有一颗在途子弹');
+  const bulletsAtEnd = st.bullets.length;
+  st.roundTime = st.config.roundTime;   // 时间到 → endRound
+  E.step(st, [null, null]);
+  check(st.phase === 'roundEnd', '回合应进入 roundEnd（等待下一回合的 2.5 秒）');
+  check(st.tanks.filter((t) => t.alive).length === 2, '回合结束时无人阵亡（时间到结束，没有胜者加分）');
+  // roundEnd 期间继续推进：子弹继续飞、可能命中
+  let settled = false;
+  for (let k = 0; k < 80 && !settled; k++) {
+    E.step(st, [null, null]);
+    if (st.events.some((ev) => ev.type === 'hit' || ev.type === 'poof')) settled = true;
+    if (st.phase !== 'roundEnd') break;
+  }
+  check(settled, 'roundEnd 期间子弹应继续飞行并结算（hit 或消失）');
+  console.log(`  子弹 ${bulletsAtEnd} 颗在颁奖后继续飞行并结算 ✓`);
 }
 
 console.log(failures ? `\n共 ${failures} 项失败` : '\n全部通过 ✓');
