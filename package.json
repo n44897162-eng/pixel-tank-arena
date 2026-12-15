@@ -19,7 +19,7 @@
     "start": "node tools/server.js",
     "serve": "node tools/serve.js",
     "simulate": "node tools/simulate.js",
-    "test": "node tools/test-engine.js && node tools/test-docs.js && node tools/test-net.js"
+    "test": "node tools/test-engine.js && node tools/test-docs.js && node tools/test-net.js && node tools/test-static.js"
   },
   "keywords": [
     "game",

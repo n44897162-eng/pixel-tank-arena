@@ -57,7 +57,17 @@ b { color: #fff; }
   display: grid; grid-template-columns: 300px 320px 1fr; gap: 14px;
   padding: 14px 22px; align-items: start; max-width: 1400px;
 }
-@media (max-width: 1100px) { .lobby-grid { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 1100px) { .lobby-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+/* 平板竖屏/窄桌面窗口（没有 mobile UA，拿不到 body.is-mobile）：
+   两列的最小内容宽度仍会把大厅撑出视口，这里退回单列并让顶栏换行。 */
+@media (max-width: 760px) {
+  .lobby-grid { grid-template-columns: minmax(0, 1fr); padding: 10px; }
+  .lobby-grid > .panel { min-width: 0; }
+  .topbar { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
+  .topbar-actions { width: 100%; }
+  .topbar-actions .btn { flex: 1; padding: 9px 8px; }
+  .lobby-footer { padding-left: 12px; padding-right: 12px; }
+}
 .panel {
   background: var(--panel); border: 1px solid var(--line); padding: 14px;
   box-shadow: 3px 3px 0 rgba(0,0,0,0.35);
@@ -469,4 +479,12 @@ body.is-mobile #btnNames { padding: 4px 7px; font-size: 11px; }
   body.is-mobile .side, .toast, #btnStart, .modal, .modal-box { transition: none !important; }
   body.is-mobile .side { will-change: auto; }
   #touchStick .stick-knob { will-change: auto; }
+}
+
+/* 窄桌面/平板没有 is-mobile 抽屉：把侧栏放到画布下方，别把 1fr 挤成 70px。
+   必须放在 .battle-main/.side 的基础规则之后，否则同优先级会被后者覆盖。 */
+@media (max-width: 760px) {
+  #battleView { height: 100vh; height: 100dvh; }
+  .battle-main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+  .side { max-height: 36vh; border-left: 0; border-top: 2px solid var(--line); }
 }
