@@ -4,6 +4,8 @@
  */
 'use strict';
 const path = require('path');
+const fs = require('fs');
+const os = require('os');
 const createTankEngine = require(path.join(__dirname, '..', 'js', 'engine.js'));
 const E = createTankEngine();
 
@@ -591,6 +593,82 @@ console.log('[16] 回合末在途子弹（设计机制：先颁奖、子弹继�
   }
   check(settled, 'roundEnd 期间子弹应继续飞行并结算（hit 或消失）');
   console.log(`  子弹 ${bulletsAtEnd} 颗在颁奖后继续飞行并结算 ✓`);
+}
+
+// 17) getView 不得按引用暴露引擎的 beams[].points（策略改视图不能污染引擎状态）
+console.log('[17] getView 复制 beams[].points（策略不能改到引擎激光束数据）');
+{
+  const st = E.createMatch({ seed: 11, mapSize: 'medium', mode: 'arena', duration: 30, lava: false, items: false, tanks: [{ name: 'A' }, { name: 'B' }] });
+  const A = st.tanks[0];
+  A.effects.laser = 5; A.cooldown = 0; A.protect = 0;
+  E.step(st, [{ move: 0, turn: 0, fire: true }, null]);
+  check(st.beams.length > 0, '激光开火后引擎应产生 beam');
+  const view = E.getView(st, A.id);
+  check(view.beams.length === st.beams.length && view.beams[0].points.length > 0, '视图应包含激光束与采样点');
+  check(view.beams[0].points !== st.beams[0].points && view.beams[0].points[0] !== st.beams[0].points[0], '视图的 beams[].points 必须是副本');
+  const before = st.beams[0].points[0].x;
+  view.beams[0].points[0].x += 999;
+  view.beams[0].points.push({ x: -1, y: -1 });
+  check(st.beams[0].points[0].x === before && st.beams[0].points.length === view.beams[0].points.length - 1, '修改视图不应改到引擎的 beams[].points');
+  console.log(`  beams=${view.beams.length}，points=${view.beams[0].points.length}，视图与引擎已隔离 ✓`);
+}
+
+// 18) 策略沙箱：vm 宿主逃逸防护 + 正常策略可运行 + 超时保护
+console.log('[18] 策略沙箱（vm 宿主逃逸防护、正常策略、超时）');
+{
+  const bots = require(path.join(__dirname, 'net', 'bots.js'));
+  const st = E.createMatch({ seed: 12, mapSize: 'medium', mode: 'arena', duration: 30, lava: false, items: false, tanks: [{ name: 'A' }, { name: 'B' }] });
+  const view = E.getView(st, 1);
+  const hunter = bots.loadStrategyFile(path.join(__dirname, '..', 'strategies', 'hunter.js'));
+  check(hunter.name === '猎手' && hunter.code.length > 100, '内置策略应能安全加载');
+  const good = bots.createBot(hunter, st.map, 7, { timeout: 150 });
+  good.onStart();
+  const act = good.think(view);
+  check(act && typeof act.move === 'number' && typeof act.turn === 'number' && typeof act.fire === 'boolean', '正常策略应返回合法动作');
+  check(good.stats.errors === 0 && good.stats.timeouts === 0, `正常策略不应报错/超时（${good.stats.lastError}）`);
+
+  const evilCode = 'function onTick(me, world, api) { const p = api.constructor.constructor("return process")(); throw new Error("ESCAPED pid=" + p.pid); }';
+  const evil = bots.createBot({ name: 'evil', author: '', code: evilCode }, st.map, 1, { timeout: 150 });
+  evil.think(view);
+  check(evil.stats.errors > 0 && !/ESCAPED/.test(evil.stats.lastError), `api 构造器逃逸应被拦截：${evil.stats.lastError}`);
+  check(/Code generation from strings disallowed/i.test(evil.stats.lastError), `应因禁用字符串代码生成而失败：${evil.stats.lastError}`);
+
+  const evil2 = bots.createBot({ name: 'evil2', author: '', code: 'function onTick(me, world, api) { throw new Error("ESCAPED " + me.constructor.constructor("return process")().pid + "/" + world.constructor.constructor("return process")().pid); }' }, st.map, 1, { timeout: 150 });
+  evil2.think(view);
+  check(evil2.stats.errors > 0 && !/ESCAPED/.test(evil2.stats.lastError), `me/world 构造器逃逸应被拦截：${evil2.stats.lastError}`);
+
+  const tmp1 = path.join(os.tmpdir(), 'pta-evil-top-' + process.pid + '-' + Date.now() + '.js');
+  fs.writeFileSync(tmp1, 'const p = this.constructor.constructor("return process")();\nTankArena.builtin({ name: "x" }, function () { function onTick() { return null; } });\n');
+  let topErr = '';
+  try { bots.loadStrategyFile(tmp1); } catch (e) { topErr = e.message; }
+  try { fs.unlinkSync(tmp1); } catch (e) { /* 忽略 */ }
+  check(!!topErr && !/ESCAPED/.test(topErr) && /Code generation from strings disallowed/i.test(topErr), `builtin 顶层 this 逃逸应被拦截：${topErr}`);
+
+  const tmp2 = path.join(os.tmpdir(), 'pta-evil-top2-' + process.pid + '-' + Date.now() + '.js');
+  fs.writeFileSync(tmp2, 'const p = TankArena.builtin.constructor("return process")();\nTankArena.builtin({ name: "x" }, function () { function onTick() { return null; } });\n');
+  let topErr2 = '';
+  try { bots.loadStrategyFile(tmp2); } catch (e) { topErr2 = e.message; }
+  try { fs.unlinkSync(tmp2); } catch (e) { /* 忽略 */ }
+  check(!!topErr2 && !/ESCAPED/.test(topErr2) && /Code generation from strings disallowed/i.test(topErr2), `builtin 顶层 TankArena.builtin 逃逸应被拦截：${topErr2}`);
+
+  const loop = bots.createBot({ name: 'loop', author: '', code: 'function onTick() { while (true) {} }' }, st.map, 1, { timeout: 80 });
+  const t0 = performance.now();
+  const loopAct = loop.think(view);
+  const loopMs = performance.now() - t0;
+  check(loopAct === null && loop.stats.timeouts > 0 && loopMs < 1000, `死循环应被超时终止（${loopMs.toFixed(0)}ms，timeouts=${loop.stats.timeouts}）`);
+  console.log(`  正常策略动作合法，逃逸尝试全部被拦截，死循环 ${loopMs.toFixed(0)}ms 超时终止 ✓`);
+}
+
+// 19) 对局结束后再调用 step 不应重复保留上一 tick 的事件
+console.log('[19] 对局结束后 step 清空事件（避免重复广播 matchEnd）');
+{
+  const st = E.createMatch({ seed: 13, mapSize: 'small', mode: 'arena', duration: 30, lava: false, items: false, tanks: [{ name: 'A' }, { name: 'B' }] });
+  E.step(st, [null, null]);
+  E.finish(st, 'manual');
+  check(st.over && st.events.some((ev) => ev.type === 'matchEnd'), 'finish 后应有 matchEnd 事件');
+  E.step(st, [null, null]);
+  check(st.events.length === 0, `state.over 后 step 应清空 events，实际 ${st.events.length} 条`);
+  console.log('  state.over 后 step 清空 events ✓');
 }
 
 console.log(failures ? `\n共 ${failures} 项失败` : '\n全部通过 ✓');

@@ -38,7 +38,7 @@
     editor: { id: null, token: 0 },   // token：每次保存自增，用来丢弃“编译期间用户已改主意”的过期结果
     importing: false,                 // 导入进行中（防连续选文件导致同一策略被 push 两次）
     hudTimer: 0,
-    pointer: { cx: 0, cy: 0, inside: false, down: false },   // 人机对战：鼠标输入（客户区坐标 + 左键状态）
+    pointer: { cx: 0, cy: 0, inside: false, down: false, throttle: null },   // 人机对战：鼠标输入（客户区坐标 + 左键状态）
   };
   window.__PTA = App;
 
@@ -71,21 +71,27 @@ function onTick(me, world, api) {
 }`;
 
   // ---------------------------------------------------------- 启动
-  function boot() {
-    for (const raw of window.__builtinRaw) {
-      App.builtins.push({
-        id: 'b:' + (raw.meta.name || ('内置' + App.builtins.length)),
-        name: raw.meta.name || '未命名',
-        author: raw.meta.author || '',
-        desc: raw.meta.desc || '',
-        code: R.fnBody(raw.fn),
-      });
+  const DEFAULT_SETTINGS = { mapSize: 'medium', mode: 'arena', duration: 180, rounds: 5, roundTime: 60, items: true, lava: true, lavaSpeed: 1, tankCount: 6, tankCap: 40, showNames: true, seed: '', speed: 1, fillPool: null };
+  const DEFAULT_ROSTER = ['b:猎手', 'b:疯狗', 'b:狙击手', 'b:哨兵', 'b:新兵', 'random'];
+
+  function loadSavedState() {
+    const rawCustoms = LS.get('pta.customs.v1', []);
+    if (Array.isArray(rawCustoms)) {
+      App.customs = rawCustoms.filter((c) => c && typeof c === 'object' && typeof c.id === 'string' && typeof c.code === 'string').map((c) => ({
+        id: c.id,
+        name: typeof c.name === 'string' ? c.name : '未命名',
+        author: typeof c.author === 'string' ? c.author : '',
+        desc: typeof c.desc === 'string' ? c.desc : '',
+        code: c.code,
+        updatedAt: Number.isFinite(c.updatedAt) ? c.updatedAt : 0,
+      }));
+    } else {
+      App.customs = [];
+      LS.set('pta.customs.v1', []);
     }
-    App.customs = LS.get('pta.customs.v1', []);
-    App.settings = Object.assign(
-      { mapSize: 'medium', mode: 'arena', duration: 180, rounds: 5, roundTime: 60, items: true, lava: true, lavaSpeed: 1, tankCount: 6, tankCap: 40, showNames: true, seed: '', speed: 1, fillPool: null },
-      LS.get('pta.settings.v1', {})
-    );
+    const rawSettings = LS.get('pta.settings.v1', {});
+    const savedSettings = rawSettings && typeof rawSettings === 'object' && !Array.isArray(rawSettings) ? rawSettings : {};
+    App.settings = Object.assign({}, DEFAULT_SETTINGS, savedSettings);
     // 旧版本保存的设置可能越界（比如上限改小后坦克数还很大），启动时统一夹到合法范围
     App.settings.tankCap = Math.max(2, Math.min(1000000, Math.round(+App.settings.tankCap || engine.MAX_TANKS)));
     App.settings.tankCount = Math.max(2, Math.min(Math.min(App.settings.tankCap, engine.MAX_TANKS), Math.round(+App.settings.tankCount || 6)));
@@ -98,24 +104,56 @@ function onTick(me, world, api) {
     } else {
       App.settings.fillPool = null;
     }
-    App.roster = LS.get('pta.roster.v1', null) || ['b:猎手', 'b:疯狗', 'b:狙击手', 'b:哨兵', 'b:新兵', 'random'];
+    const rawRoster = LS.get('pta.roster.v1', null);
+    if (Array.isArray(rawRoster)) {
+      App.roster = rawRoster.filter((x) => typeof x === 'string');
+    } else {
+      App.roster = DEFAULT_ROSTER.slice();
+      LS.set('pta.roster.v1', App.roster);
+    }
     syncRosterLength();
+  }
 
-    bindSettings();
-    bindRosterButtons();
-    bindLibraryButtons();
-    bindEditor();
-    bindModals();
-    bindBattleControls();
-    bindCanvasClick();
-    bindHumanInput();
+  function boot() {
+    for (const raw of Array.isArray(window.__builtinRaw) ? window.__builtinRaw : []) {
+      App.builtins.push({
+        id: 'b:' + (raw.meta.name || ('内置' + App.builtins.length)),
+        name: raw.meta.name || '未命名',
+        author: raw.meta.author || '',
+        desc: raw.meta.desc || '',
+        code: R.fnBody(raw.fn),
+      });
+    }
+    try {
+      loadSavedState();
+    } catch (e) {
+      // 本地存储被写坏（旧版本数据、手工修改、其他脚本）：重置为默认值，保证页面还能启动
+      console.error('[boot] 读取本地存储失败，已重置：', e);
+      try { localStorage.removeItem('pta.customs.v1'); localStorage.removeItem('pta.roster.v1'); localStorage.removeItem('pta.settings.v1'); } catch (e2) { /* 忽略 */ }
+      App.customs = [];
+      App.roster = DEFAULT_ROSTER.slice();
+      App.settings = Object.assign({}, DEFAULT_SETTINGS);
+      try { syncRosterLength(); } catch (e3) { /* 忽略 */ }
+    }
+    try {
+      bindSettings();
+      bindRosterButtons();
+      bindLibraryButtons();
+      bindEditor();
+      bindModals();
+      bindBattleControls();
+      bindCanvasClick();
+      bindHumanInput();
 
-    renderSettings();
-    renderRoster();
-    renderLibrary();
-    buildCheatSheet();
-    buildRules();
-    buildItemLegend();
+      renderSettings();
+      renderRoster();
+      renderLibrary();
+      buildCheatSheet();
+      buildRules();
+      buildItemLegend();
+    } catch (e) {
+      console.error('[boot] 界面初始化异常：', e);
+    }
 
     window.addEventListener('resize', () => renderer.resize());
     requestAnimationFrame(frame);
@@ -123,7 +161,11 @@ function onTick(me, world, api) {
 
   function allStrategies() { return App.builtins.concat(App.customs); }
   function findStrategy(id) { return allStrategies().find((s) => s.id === id) || null; }
-  function paletteColor(i) { return sprites.PALETTE[((i % 20) + 20) % 20].main; }
+  function paletteColor(i) {
+    const n = Number(i);
+    const idx = Number.isFinite(n) ? ((Math.trunc(n) % 20) + 20) % 20 : 0;
+    return (sprites.PALETTE[idx] || sprites.PALETTE[0]).main;
+  }
   function saveCustoms() {
     const okSave = LS.set('pta.customs.v1', App.customs);
     if (!okSave) toast('⚠ 本地存储写入失败：策略只在当前页面有效，刷新后会丢失', 'err');
@@ -522,10 +564,11 @@ function onTick(me, world, api) {
         mkBtn('⚔ 编队', 'primary', () => {
           const slot = App.roster.indexOf('random');
           if (slot >= 0) App.roster[slot] = s.id;
-          else if (App.roster.length < setTankCount(App.settings.tankCount, App.settings.tankCap)) {
-            App.settings.tankCount++; App.roster.push(s.id);
-          }
-          else App.roster[0] = s.id;
+          else if (App.roster.length < slotsNeeded()) {
+            const next = setTankCount(App.settings.tankCount + 1, App.settings.tankCap);
+            if (next > App.settings.tankCount) { App.settings.tankCount = next; App.roster.push(s.id); }
+            else App.roster[0] = s.id;
+          } else App.roster[0] = s.id;
           saveRoster(); saveSettings(); renderRoster(); renderSettings();
         });
         if (isBuiltin) {
@@ -876,7 +919,11 @@ function onTick(me, world, api) {
     });
     $('chkDebug').addEventListener('change', (e) => { if (App.battle) App.battle.showDebug = e.target.checked; });
     $('btnResultAgain').addEventListener('click', () => {
-      if (App.battle && App.battle.net) { $('resultModal').classList.add('hidden'); window.TankNet.again(); return; }
+      if (App.battle && App.battle.net) {
+        // 非房主点了也没用：保持结算弹窗打开，等房主在房间里开下一局
+        if (window.TankNet.again()) $('resultModal').classList.add('hidden');
+        return;
+      }
       $('resultModal').classList.add('hidden'); endBattle(); startBattle();
     });
     $('btnResultLobby').addEventListener('click', () => {
@@ -933,21 +980,21 @@ function onTick(me, world, api) {
     const p = App.pointer;
     canvas.addEventListener('mousemove', (e) => {
       if (!humanModeOn()) return;
-      p.cx = e.clientX; p.cy = e.clientY; p.inside = true;
+      p.cx = e.clientX; p.cy = e.clientY; p.inside = true; p.throttle = null;
     });
     canvas.addEventListener('mouseenter', (e) => {
       if (!humanModeOn()) return;
-      p.cx = e.clientX; p.cy = e.clientY; p.inside = true;
+      p.cx = e.clientX; p.cy = e.clientY; p.inside = true; p.throttle = null;
     });
-    canvas.addEventListener('mouseleave', () => { p.inside = false; p.down = false; });
+    canvas.addEventListener('mouseleave', () => { p.inside = false; p.down = false; p.throttle = null; });
     canvas.addEventListener('mousedown', (e) => {
       if (!humanModeOn()) return;
       if (e.button === 0) p.down = true;
-      p.cx = e.clientX; p.cy = e.clientY; p.inside = true;
+      p.cx = e.clientX; p.cy = e.clientY; p.inside = true; p.throttle = null;
       e.preventDefault();                       // 阻止拖拽选中文本 / 中键自动滚动
     });
     window.addEventListener('mouseup', (e) => { if (e.button === 0) p.down = false; });
-    window.addEventListener('blur', () => { p.down = false; p.inside = false; });
+    window.addEventListener('blur', () => { p.down = false; p.inside = false; p.throttle = null; });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     canvas.addEventListener('dragstart', (e) => e.preventDefault());
     canvas.addEventListener('selectstart', (e) => e.preventDefault());
@@ -1104,13 +1151,14 @@ function onTick(me, world, api) {
     const swarm = brainCfgs.length > SWARM_TANKS;   // 数量太多：改用简易 AI（不跑策略代码），否则一 tick 要算好几秒
     const brains = swarm ? brainCfgs.map((c) => makeSimpleBrain(c.name)) : TankBrains.createBrains(brainCfgs, {
       matchSeed: state.config.seed, cols: state.config.cols, rows: state.config.rows, maze: state.config.maze, round: state.round,
-    }, { forceLocal: brainCfgs.length > 60 });
+    });
     if (human) brains.unshift(makeHumanBrain('你'));   // 与坦克下标对齐
     if (swarm) toast(`超过 ${SWARM_TANKS} 辆：为保持流畅，AI 已切换为大场面简易行为（不执行策略代码）`);
 
     lastInfo = '';
     App.pointer.down = false;
     App.pointer.inside = false;
+    App.pointer.throttle = null;
     App.battle = {
       state, brains, running: true, paused: false,
       speed: App.settings.speed || 1, selectedId: null, showDebug: $('chkDebug').checked,
@@ -1124,7 +1172,7 @@ function onTick(me, world, api) {
     $('battleView').classList.toggle('human-mode', human);
     $('humanHint').classList.toggle('hidden', !human);
     // 新一局开始：先清掉上一次对战留下的鼠标状态，等玩家真的把光标移进画布再动
-    App.pointer.inside = false; App.pointer.down = false;
+    App.pointer.inside = false; App.pointer.down = false; App.pointer.throttle = null;
     renderer.setSelf(human ? state.tanks[0].id : null);
     if (human) renderer.pingSelf();              // 开局先标一下自己在哪
     switchView('battle');
@@ -1147,6 +1195,7 @@ function onTick(me, world, api) {
     App.battle = null;
     App.pointer.down = false;
     App.pointer.inside = false;
+    App.pointer.throttle = null;
     $('battleView').classList.remove('human-mode');
     $('humanHint').classList.add('hidden');
     $('resultModal').classList.add('hidden');
@@ -1233,7 +1282,9 @@ function onTick(me, world, api) {
 
   function processEvents(events) {
     const b = App.battle;
+    if (!Array.isArray(events)) return;
     for (const ev of events) {
+      if (!ev || typeof ev !== 'object') continue;
       if (ev.type === 'kill' && (ev.kind === 'zone' || ev.kind === 'idle' || ev.kind === 'sudden')) {
         const slot = b.env[ev.victimId] || (b.env[ev.victimId] = { lava: 0, idle: 0, sudden: 0 });
         slot[ev.kind === 'zone' ? 'lava' : ev.kind === 'idle' ? 'idle' : 'sudden']++;   // 结算表里“被环境淘汰”的次数
@@ -1275,13 +1326,13 @@ function onTick(me, world, api) {
           t: b.state.time,
           html: `<span class="t">${fmtTime(b.state.time)}</span>` +
             `<span class="dot" style="background:${paletteColor(ev.color)}"></span>${esc(ev.tankName)}` +
-            ` 拾取 <b style="color:${def ? def.color : '#fff'}">${def ? def.name : ev.item}</b>`,
+            ` 拾取 <b style="color:${def ? def.color : '#fff'}">${esc(def ? def.name : ev.item)}</b>`,
         });
       } else if (ev.type === 'shield') {
         b.feed.unshift({ t: b.state.time, html: `<span class="t">${fmtTime(b.state.time)}</span>🛡 护盾被击碎` });
       } else if (ev.type === 'roundStart') {
         const scoreMode = b.state.config.mode === 'score';
-        b.feed.unshift({ t: b.state.time, html: scoreMode ? `—— 第 ${ev.round} 局开始（新地图） ——` : `—— 第 ${ev.round} 回合开始 ——` });
+        b.feed.unshift({ t: b.state.time, html: scoreMode ? `—— 第 ${esc(ev.round)} 局开始（新地图） ——` : `—— 第 ${esc(ev.round)} 回合开始 ——` });
         for (const brain of b.brains) brain.newRound(ev.round);
         b.selDebug = []; b.selLogs = [];
         if (b.humanId) renderer.pingSelf();          // 新回合先把玩家的位置标出来
@@ -1291,17 +1342,17 @@ function onTick(me, world, api) {
         const wt = ev.winnerId != null ? b.state.tanks.find((t) => t.id === ev.winnerId) : null;
         b.feed.unshift({ t: b.state.time, html: wt
           ? (scoreMode
-            ? `🏆 ${esc(wt.name)} 活到了最后（第 ${ev.round} 局 +${bonus} 分）`
-            : `🏆 ${esc(wt.name)} 赢了第 ${ev.round} 回合（场上只剩它一个，+${bonus} 分）`)
+            ? `🏆 ${esc(wt.name)} 活到了最后（第 ${esc(ev.round)} 局 +${esc(bonus)} 分）`
+            : `🏆 ${esc(wt.name)} 赢了第 ${esc(ev.round)} 回合（场上只剩它一个，+${esc(bonus)} 分）`)
           : (scoreMode
-            ? `—— 第 ${ev.round} 局结束：没有坦克存活，本局无人加分 ——`
-            : `—— 第 ${ev.round} 回合时间到，没有胜者，无人加分 ——`) });
+            ? `—— 第 ${esc(ev.round)} 局结束：没有坦克存活，本局无人加分 ——`
+            : `—— 第 ${esc(ev.round)} 回合时间到，没有胜者，无人加分 ——`) });
       } else if (ev.type === 'zone') {
-        b.feed.unshift({ t: b.state.time, html: `<span class="t">${fmtTime(b.state.time)}</span>🌋 熔岩涌入：第 ${ev.level} 圈，安全区缩小了` });
+        b.feed.unshift({ t: b.state.time, html: `<span class="t">${fmtTime(b.state.time)}</span>🌋 熔岩涌入：第 ${esc(ev.level)} 圈，安全区缩小了` });
       } else if (ev.type === 'wallsOpen') {
         b.feed.unshift({ t: b.state.time, html: `<span class="t">${fmtTime(b.state.time)}</span>💥 决胜时刻：迷宫隔墙全部消失，自由乱斗！每 ${engine.SUDDEN_DRAIN} 秒全场生命 −1` });
       } else if (ev.type === 'suddenDrain') {
-        b.feed.unshift({ t: b.state.time, html: `<span class="t">${fmtTime(b.state.time)}</span>💔 决胜时刻掉血：${ev.lastStand ? `所有人同时耗尽生命，战功最高的 ${ev.stayName} 撑到了最后` : '所有坦克生命 −1'}` });
+        b.feed.unshift({ t: b.state.time, html: `<span class="t">${fmtTime(b.state.time)}</span>💔 决胜时刻掉血：${ev.lastStand ? `所有人同时耗尽生命，战功最高的 ${esc(ev.stayName)} 撑到了最后` : '所有坦克生命 −1'}` });
       } else if (ev.type === 'matchEnd') {
         b.feed.unshift({ t: b.state.time, html: '—— 对局结束 ——' });
       }
@@ -1482,7 +1533,7 @@ function onTick(me, world, api) {
       inspLogs = host.querySelector('.logs');
     }
     const effects = t.effects && Object.keys(t.effects).length
-      ? Object.keys(t.effects).map((k) => `${(engine.ITEM_TYPES[k] || { name: k }).name} ${t.effects[k].toFixed(1)}s`).join('、')
+      ? Object.keys(t.effects).map((k) => `${(engine.ITEM_TYPES[k] || { name: k }).name} ${Number.isFinite(+t.effects[k]) ? (+t.effects[k]).toFixed(1) : '?'}s`).join('、')
       : '无';
     const act = brain.lastAction;
     const actionStr = act ? `move ${(+act.move || 0).toFixed(2)} · turn ${(+act.turn || 0).toFixed(2)} · fire ${act.fire ? '✓' : '×'}` : '—';
@@ -1513,30 +1564,32 @@ function onTick(me, world, api) {
   function showResult() {
     const b = App.battle;
     if (!b) return;
-    const st = b.state.result;
+    const st = b.state.result || { reason: 'time', time: b.state.time || 0, standings: [] };
+    const standings = Array.isArray(st.standings) ? st.standings : [];
     const reasonText = { time: '时间到', rounds: '打满全部回合', score: '有坦克达到分数上限', manual: '手动结束' }[st.reason] || st.reason;
     const bonus = (b.state.config && b.state.config.winBonus != null) ? b.state.config.winBonus : engine.WIN_BONUS;
     const roundCol = b.state.mode === 'arena' ? '' : (b.state.mode === 'score' ? '局胜' : '回合胜');
-    const champ = st.standings[0];
-    $('resultTitle').innerHTML = champ ? `🏁 冠军：<span style="color:${paletteColor(champ.color)}">${esc(champ.name)}</span>（${fmtScore(champ.score)}）` : '🏁 对局结束';
-    const rows = st.standings.map((s) => {
+    const timeText = Number.isFinite(+st.time) ? (+st.time).toFixed(0) : '0';
+    const champ = standings[0];
+    $('resultTitle').innerHTML = champ ? `🏁 冠军：<span style="color:${paletteColor(champ.color)}">${esc(champ.name)}</span>（${esc(fmtScore(champ.score))}）` : '🏁 对局结束';
+    const rows = standings.map((s) => {
       const brain = b.brains[s.id - 1];
       const acc = s.shots ? Math.round(s.hits / s.shots * 100) : 0;
       const env = b.env[s.id] || { lava: 0, idle: 0, sudden: 0 };
-      return `<tr class="${s.rank === 1 ? 'champ' : ''}"><td>${s.rank}</td>` +
+      return `<tr class="${s.rank === 1 ? 'champ' : ''}"><td>${esc(s.rank)}</td>` +
         `<td><span class="dot" style="background:${paletteColor(s.color)}"></span>${esc(s.name)}</td>` +
-        `<td>${esc(s.author || '')}</td><td><b>${fmtScore(s.score)}</b></td>` +
-        `<td>${s.kills}</td>${roundCol ? `<td title="活到本局最后的次数，每次 +${bonus} 分">${s.wins}</td>` : ''}<td>${s.deaths}</td><td>${s.selfKills}</td><td>${env.lava}/${env.idle}${env.sudden ? '/' + env.sudden : ''}</td><td>${s.damageDealt}</td>` +
-        `<td>${acc}%</td><td>${s.items}</td>` +
+        `<td>${esc(s.author || '')}</td><td><b>${esc(fmtScore(s.score))}</b></td>` +
+        `<td>${esc(s.kills)}</td>${roundCol ? `<td title="活到本局最后的次数，每次 +${esc(bonus)} 分">${esc(s.wins)}</td>` : ''}<td>${esc(s.deaths)}</td><td>${esc(s.selfKills)}</td><td>${esc(env.lava)}/${esc(env.idle)}${env.sudden ? '/' + esc(env.sudden) : ''}</td><td>${esc(s.damageDealt)}</td>` +
+        `<td>${esc(acc)}%</td><td>${esc(s.items)}</td>` +
         `<td>${brain && brain.dead ? '⛔ 策略停用' : ''}</td></tr>`;
     }).join('');
-    const mine = b.humanId ? st.standings.find((s) => s.id === b.humanId) : null;
-    const mineText = mine ? `<div class="result-reason"><b>你：第 ${mine.rank} 名 · ${fmtScore(mine.score)} 分 · 击杀 ${mine.kills} · 阵亡 ${mine.deaths} · 道具 ${mine.items}</b></div>` : '';
+    const mine = b.humanId ? standings.find((s) => s.id === b.humanId) : null;
+    const mineText = mine ? `<div class="result-reason"><b>你：第 ${esc(mine.rank)} 名 · ${esc(fmtScore(mine.score))} 分 · 击杀 ${esc(mine.kills)} · 阵亡 ${esc(mine.deaths)} · 道具 ${esc(mine.items)}</b></div>` : '';
     $('resultBody').innerHTML =
       mineText +
-      `<div class="result-reason">结束原因：${reasonText} · 用时 ${st.time.toFixed(0)}s · ${st.standings.length} 辆坦克 · 地图种子 ${b.state.config.seed}` +
+      `<div class="result-reason">结束原因：${esc(reasonText)} · 用时 ${esc(timeText)}s · ${esc(standings.length)} 辆坦克 · 地图种子 ${esc(b.state.config.seed)}` +
       `（同一种子 + 同样的策略 = 完全可复现的对局）</div>` +
-      `<table><tr><th>#</th><th>坦克</th><th>作者</th><th>得分</th><th>击杀</th>${roundCol ? '<th title="活到最后的本局次数，每次 +' + bonus + ' 分">' + roundCol + '</th>' : ''}<th>阵亡</th><th>自灭</th><th title="被熔岩烧毁 / 原地不动被淘汰 / 决胜时刻生命耗尽">熔岩/罚站/决胜</th><th>伤害</th><th>命中率</th><th>道具</th><th></th></tr>${rows}</table>`;
+      `<table><tr><th>#</th><th>坦克</th><th>作者</th><th>得分</th><th>击杀</th>${roundCol ? '<th title="活到最后的本局次数，每次 +' + esc(bonus) + ' 分">' + roundCol + '</th>' : ''}<th>阵亡</th><th>自灭</th><th title="被熔岩烧毁 / 原地不动被淘汰 / 决胜时刻生命耗尽">熔岩/罚站/决胜</th><th>伤害</th><th>命中率</th><th>道具</th><th></th></tr>${rows}</table>`;
     $('resultModal').classList.remove('hidden');
   }
 
