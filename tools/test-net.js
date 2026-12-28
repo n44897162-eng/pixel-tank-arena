@@ -194,7 +194,7 @@ function rawUpgrade(port, headers) {
 
     // 准备 → 开局
     B.send({ t: 'ready', on: true });
-    await A.wait((m) => m.t === 'room' && m.room.players.every((p) => p.ready || p.id === roomA.room.hostId), 2000, '全员准备');
+    await A.wait((m) => m.t === 'room' && m.room.players.length === 2 && m.room.players.every((p) => p.ready || p.id === roomA.room.hostId), 2000, '全员准备');
     A.send({ t: 'start' });
     const startA = await A.wait((m) => m.t === 'start', 3000, 'start');
     const startB = await B.wait((m) => m.t === 'start', 3000, 'start');
