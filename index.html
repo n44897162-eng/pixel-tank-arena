@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval' blob:; worker-src 'self' blob:; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>像素坦克竞技场 · AI 策略对战</title>
 <link rel="stylesheet" href="css/style.css">
 </head>
@@ -341,14 +342,7 @@
 <script src="js/sprites.js"></script>
 <script src="js/render.js"></script>
 <script src="js/brains.js"></script>
-<script>
-  // 内置策略收集器：strategies/*.js 在加载时调用 TankArena.builtin 注册自己
-  window.__builtinRaw = [];
-  window.TankArena = {
-    builtin: function (meta, fn) { window.__builtinRaw.push({ meta: meta || {}, fn: fn }); },
-    register: function (meta, fn) { window.__builtinRaw.push({ meta: meta || {}, fn: fn }); },
-  };
-</script>
+<script src="js/builtin-collector.js"></script>
 <script src="strategies/rookie.js"></script>
 <script src="strategies/random.js"></script>
 <script src="strategies/rusher.js"></script>

@@ -43,13 +43,25 @@
   let roomListTimer = 0;
   let inputTimer = 0;
   let aim = { x: NaN, y: NaN, fire: false, throttle: null };
-  // 断线重连：token 存 sessionStorage，同一标签页重连后服务器凭它把原来的坦克还给你
+  // 断线重连：token 存 sessionStorage，同一标签页重连后服务器凭它把原来的坦克还给你。
+  // 用 CSPRNG 生成（crypto.getRandomValues 在非 HTTPS 的局域网页面也可用），避免被预测后顶号/抢座。
+  function randomToken() {
+    try {
+      if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+        const buf = new Uint8Array(16);
+        crypto.getRandomValues(buf);
+        return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+      }
+      if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+    } catch (e) { /* 回退到弱随机（仅极端环境） */ }
+    return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+  }
   const TOKEN = (function () {
     try {
       let t = sessionStorage.getItem('pta.net.token');
-      if (!t) { t = Math.random().toString(36).slice(2) + Date.now().toString(36); sessionStorage.setItem('pta.net.token', t); }
+      if (!t) { t = randomToken(); sessionStorage.setItem('pta.net.token', t); }
       return t;
-    } catch (e) { return 't' + Date.now().toString(36); }
+    } catch (e) { return randomToken(); }
   })();
   let reconnectTries = 0;
   let reconnectTimer = 0;   // 退避重连的定时器：离开对局/连接恢复时要清掉，否则会“偷偷连回去”
@@ -128,10 +140,20 @@
 
   function connect() {
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) { updateUi(); return; }
+    if (ws) {
+      // 旧连接已进入 CLOSING/CLOSED：先解绑处理器再关闭，避免旧 onclose 覆盖新连接状态
+      const old = ws;
+      old.onopen = null; old.onmessage = null; old.onclose = null; old.onerror = null;
+      try { old.close(); } catch (e) { /* 忽略 */ }
+      ws = null;
+    }
     netUrl = candidateUrl();
     setStatus('连接中…', 'wait');
-    try { ws = new WebSocket(netUrl); } catch (e) { setStatus('地址无效', 'bad'); return; }
-    ws.onopen = () => {
+    let sock;
+    try { sock = new WebSocket(netUrl); } catch (e) { setStatus('地址无效', 'bad'); return; }
+    ws = sock;
+    sock.onopen = () => {
+      if (ws !== sock) return;
       connected = true; everConnected = true;
       myName = ($('netName').value || '').trim().slice(0, 12);
       send({ t: 'hello', name: myName, token: TOKEN });
@@ -146,12 +168,15 @@
         pendingJoin = '';
       }
     };
-    ws.onmessage = (e) => {
+    sock.onmessage = (e) => {
+      if (ws !== sock) return;
       let msg;
       try { msg = JSON.parse(e.data); } catch (err) { return; }
       onMessage(msg);
     };
-    ws.onclose = () => {
+    sock.onclose = () => {
+      if (ws !== sock) return;
+      ws = null;
       connected = false;
       if (inputTimer) { clearInterval(inputTimer); inputTimer = 0; }
       // 对局中断线：先不退局，尝试凭 token 回到原座位
@@ -170,15 +195,26 @@
       setStatus(everConnected ? '连接已断开' : '连不上服务器', 'bad');
       updateUi();
     };
-    ws.onerror = () => { setStatus('连接出错', 'bad'); };
+    sock.onerror = () => { if (ws !== sock) return; setStatus('连接出错', 'bad'); };
   }
 
   function disconnect() {
     leavingNow = true;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = 0; }
     wantReconnect = false; reconnectTries = 0; reconnectCode = '';
-    if (ws) { try { ws.close(); } catch (e) {} }
-    ws = null; connected = false; room = null; roomCode = '';
+    const old = ws;
+    ws = null;
+    if (old) {
+      old.onopen = null; old.onmessage = null; old.onclose = null; old.onerror = null;
+      try { old.close(); } catch (e) { /* 忽略 */ }
+    }
+    connected = false; room = null; roomCode = '';
+    if (inputTimer) { clearInterval(inputTimer); inputTimer = 0; }
+    if (battle) {
+      const b = battle; battle = null;
+      if (b.interpTimer) { clearInterval(b.interpTimer); b.interpTimer = 0; }
+      try { App.internal.endBattle(); } catch (e) { /* 忽略 */ }
+    }
     setStatus('未连接', '');
     updateUi();
   }
@@ -223,9 +259,9 @@
       return;
     }
     host.innerHTML = roomList.map((r) => (
-      '<button class="net-room" data-code="' + r.code + '">' +
-      '<b>' + r.code + '</b><span>' + modeLabel(r.mode) + ' · ' + r.tankCount + ' 辆</span>' +
-      '<em>' + r.players + ' 人 · 房主 ' + escapeHtml(r.host || '—') + '</em></button>'
+      '<button class="net-room" data-code="' + escapeHtml(r.code) + '">' +
+      '<b>' + escapeHtml(r.code) + '</b><span>' + escapeHtml(modeLabel(r.mode)) + ' · ' + escapeHtml(r.tankCount) + ' 辆</span>' +
+      '<em>' + escapeHtml(r.players) + ' 人 · 房主 ' + escapeHtml(r.host || '—') + '</em></button>'
     )).join('');
   }
 
@@ -597,28 +633,33 @@
   }
 
   function applyStats(b, msg) {
-    b.statRows = msg.rows;
-    for (const row of msg.rows) {
+    b.statRows = Array.isArray(msg.rows) ? msg.rows : [];
+    for (const row of b.statRows) {
+      if (!Array.isArray(row)) continue;
       const t = b.tanksById && b.tanksById[row[0]] || b.state.byId[row[0]];
       if (!t) continue;
       t.kills = row[1]; t.deaths = row[2]; t.wins = row[3]; t.damageDealt = row[4];
       t.shots = row[5]; t.hits = row[6]; t.items = row[7]; t.selfKills = row[8];
       if (Array.isArray(row[9])) {
         const ef = {};
-        for (const pair of row[9]) ef[pair[0]] = pair[1];
+        for (const pair of row[9]) {
+          if (Array.isArray(pair) && typeof pair[0] === 'string' && Number.isFinite(pair[1])) ef[pair[0]] = pair[1];
+        }
         t.effects = ef;
+      } else {
+        t.effects = {};
       }
     }
   }
 
   function tankRowMap(rows) {
     const m = new Map();
-    for (const r of rows || []) m.set(r[0], r);
+    for (const r of Array.isArray(rows) ? rows : []) if (Array.isArray(r)) m.set(r[0], r);
     return m;
   }
   function bulletRowMap(rows) {
     const m = new Map();
-    for (const r of rows || []) m.set(r[0], r);
+    for (const r of Array.isArray(rows) ? rows : []) if (Array.isArray(r)) m.set(r[0], r);
     return m;
   }
 
@@ -642,13 +683,23 @@
     // 先重建道具/激光镜像，再从“新”镜像取基准。
     // 旧实现先取基准再替换数组，基准里装的是上一帧的 items/beams，倒计时会整体错一格
     // （道具消失时还能残留一个不存在的倒计时）。
-    st.bullets = (s.bullets || []).map((r) => ({
-      id: r[0], owner: r[1], x: r[2], y: r[3], angle: r[4],
-      kind: r[5] === 2 ? 'missile' : r[5] === 1 ? 'big' : 'bullet',
-      big: r[5] === 1, ghost: !!r[6],
+    const bulletSpeed = (App.internal && App.internal.engine && App.internal.engine.PHYS && App.internal.engine.PHYS.bulletSpeed) || 120;
+    st.bullets = (Array.isArray(s.bullets) ? s.bullets : []).filter(Array.isArray).map((r) => {
+      const angle = Number.isFinite(r[4]) ? r[4] : 0;
+      const kind = r[5] === 2 ? 'missile' : r[5] === 1 ? 'big' : 'bullet';
+      const speed = kind === 'missile' ? 80 : bulletSpeed;
+      return {
+        id: r[0], owner: r[1],
+        x: Number.isFinite(r[2]) ? r[2] : 0, y: Number.isFinite(r[3]) ? r[3] : 0, angle,
+        vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
+        kind, big: r[5] === 1, ghost: !!r[6],
+      };
+    });
+    st.items = (Array.isArray(s.items) ? s.items : []).filter(Array.isArray).map((r) => ({ type: r[0], x: r[1], y: r[2], id: r[3], ttl: r[4] }));
+    st.beams = (Array.isArray(s.beams) ? s.beams : []).filter(Array.isArray).map((r) => ({
+      owner: r[0], ttl: r[1], maxTtl: 0.3,
+      points: (Array.isArray(r[2]) ? r[2] : []).filter(Array.isArray).map((p) => ({ x: p[0], y: p[1] })),
     }));
-    st.items = (s.items || []).map((r) => ({ type: r[0], x: r[1], y: r[2], id: r[3], ttl: r[4] }));
-    st.beams = (s.beams || []).map((r) => ({ owner: r[0], ttl: r[1], maxTtl: 0.3, points: (r[2] || []).map((p) => ({ x: p[0], y: p[1] })) }));
     st._countersBase = {
       rx: performance.now(),
       suddenLeft: st.sudden ? s.sudden[0] : null,
@@ -656,20 +707,24 @@
       beams: st.beams.map((bm, i) => ({ i, ttl: bm.ttl })),
     };
     // 离散状态（位置由 beforeDraw 插值）
-    for (const row of s.tanks || []) {
+    for (const row of Array.isArray(s.tanks) ? s.tanks : []) {
+      if (!Array.isArray(row)) continue;
       const t = st.byId[row[0]];
       if (!t) continue;
       t.hp = row[4];
       t.alive = !!(row[5] & 1);
       t.cooldown = row[6]; t.idle = row[7]; t.burn = row[8]; t.protect = row[9]; t.flash = row[10]; t.move = row[11];
-      const ef = {};
-      if (row[5] & 2) ef.shield = 1;
-      if (row[5] & 4) ef.cloak = 1;
-      if (row[5] & 8) ef.rapid = 1;
-      if (row[5] & 16) ef.speed = 1;
+      t.respawn = Number.isFinite(row[12]) ? row[12] : 0;
+      // 快照只带四个标志位：合并进 applyStats 下发的完整效果表，不能整体覆盖（否则 spread/big/laser 等会闪没）
+      const ef = t.effects && typeof t.effects === 'object' ? t.effects : {};
+      const flagBits = { shield: 2, cloak: 4, rapid: 8, speed: 16 };
+      for (const k in flagBits) {
+        if (row[5] & flagBits[k]) { if (!(ef[k] > 0)) ef[k] = 1; }
+        else delete ef[k];
+      }
       t.effects = ef;
     }
-    st.events = s.ev || [];
+    st.events = Array.isArray(s.ev) ? s.ev : [];
     if (st.events.length) {
       for (const ev of st.events) {
         if (ev.type === 'netLeave') toast((ev.name || '玩家') + ' 掉线了，' + (ev.bot || 'AI') + ' 接管了它的坦克', 'warn');
@@ -871,18 +926,19 @@
     canvas.addEventListener('mousemove', (e) => {
       if (!battle) return;
       const p = toWorld(e.clientX, e.clientY);
-      if (p) { aim.x = p.x; aim.y = p.y; }
+      if (p) { aim.x = p.x; aim.y = p.y; aim.throttle = null; }
     });
     canvas.addEventListener('mouseenter', (e) => {
       if (!battle) return;
       const p = toWorld(e.clientX, e.clientY);
-      if (p) { aim.x = p.x; aim.y = p.y; }
+      if (p) { aim.x = p.x; aim.y = p.y; aim.throttle = null; }
     });
-    canvas.addEventListener('mouseleave', () => { aim.x = NaN; aim.y = NaN; aim.fire = false; });
+    canvas.addEventListener('mouseleave', () => { aim.x = NaN; aim.y = NaN; aim.fire = false; aim.throttle = null; });
     canvas.addEventListener('mousedown', (e) => {
       if (!battle || e.button !== 0) return;
       e.preventDefault();
       aim.fire = true;
+      aim.throttle = null;
       sendInput();
     });
     window.addEventListener('mouseup', (e) => {
@@ -890,7 +946,7 @@
       aim.fire = false;
       if (battle) sendInput();
     });
-    window.addEventListener('blur', () => { aim.fire = false; aim.x = NaN; aim.y = NaN; });
+    window.addEventListener('blur', () => { aim.fire = false; aim.x = NaN; aim.y = NaN; aim.throttle = null; });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   }
 
@@ -963,8 +1019,10 @@
   }
 
   function again() {
-    if (!battle && roomCode && connected) { send({ t: 'start' }); return; }
+    if (!room || !room.youAreHost) { toast('只有房主能开始下一局', 'err'); return false; }
+    if (!connected) { toast('还没有连接服务器', 'err'); return false; }
     send({ t: 'start' });
+    return true;
   }
 
   // ============================================================ 弹窗

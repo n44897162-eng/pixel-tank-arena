@@ -20,7 +20,7 @@
  *   --no-items       关闭道具
  *   --no-lava        关闭熔岩蔓延（默认开启，两种模式都可以用）
  *   --timeout 毫秒   单次 onTick 超时（默认 150，与游戏里一致），超时的那一 tick 视为无动作
- *   --fast           快速模式：不做 vm 隔离与超时保护（速度快数倍；策略若写死循环会卡住本工具）
+ *   --fast           快速模式：不做沙箱隔离与超时保护（速度快数倍；只用于自己信任的策略，死循环会卡住本工具）
  *   --debug          开启 api.debug（配合 --dump-debug 输出某辆坦克的调试绘图，一般用不到）
  *   --json           以 JSON 输出汇总结果
  *   --quiet          不输出每一局的明细
@@ -32,9 +32,9 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const vm = require('vm');
 const createTankEngine = require(path.join(__dirname, '..', 'js', 'engine.js'));
 const createTankRuntime = require(path.join(__dirname, '..', 'js', 'runtime.js'));
+const { loadStrategyFile: loadSandboxStrategy, createVmStrategy } = require('./net/sandbox');
 const E = createTankEngine();
 const R = createTankRuntime();
 R.useEngine(E);
@@ -89,96 +89,70 @@ function addEntry(opts, target, count, isDir) {
 }
 
 function loadStrategyFile(file) {
-  const source = fs.readFileSync(file, 'utf8');
-  const base = path.basename(file, '.js');
-  if (/TankArena\s*\.\s*(builtin|register)\s*\(/.test(source)) {
-    let captured = null;
-    const sandbox = {
-      TankArena: {
-        builtin(meta, fn) { captured = { meta: meta || {}, code: R.fnBody(fn) }; },
-        register(meta, fn) { captured = { meta: meta || {}, code: R.fnBody(fn) }; },
-      },
-    };
-    try {
-      vm.runInNewContext(source, sandbox, { filename: file, timeout: 2000 });
-    } catch (e) {
-      console.error(`加载 ${file} 失败: ${e.message}`);
-      process.exit(2);
-    }
-    if (!captured) { console.error(`${file} 中没有找到 TankArena.builtin(...)`); process.exit(2); }
-    const m = captured.meta;
-    return { name: m.name || base, author: m.author || '', desc: m.desc || '', code: captured.code, file };
+  try {
+    return loadSandboxStrategy(file);
+  } catch (e) {
+    console.error(`加载 ${file} 失败: ${e.message}`);
+    process.exit(2);
   }
-  const nameMatch = source.match(/\/\/\s*@name\s*:?\s*(.+)/);
-  const authorMatch = source.match(/\/\/\s*@author\s*:?\s*(.+)/);
-  return { name: nameMatch ? nameMatch[1].trim() : base, author: authorMatch ? authorMatch[1].trim() : '', desc: '', code: source, file };
 }
 
-// ------------------------------------------------------------------ 策略大脑（vm 隔离 + 超时）
+// ------------------------------------------------------------------ 策略大脑（加固 vm 隔离 + 超时）
 function makeBrain(entry, map, seed, opts) {
-  const ctx = R.createContext({ map, physics: E.PHYS, helpers: E.helpers, seed, dt: E.DT, debug: !!opts.debug });
-  const api = R.createApi(ctx);
   const logs = [];
-  const stub = R.makeConsoleStub(ctx);
   const stats = { errors: 0, timeouts: 0, calls: 0, totalMs: 0, maxMs: 0, firstErrors: [] };
-  const context = vm.createContext({ __console: stub, __lib: null, __me: null, __world: null, __api: api, __out: null });
-  let lib = null, callScript = null;
   if (opts.fast) {
-    // 快速模式：直接 new Function，无超时保护
+    // 快速模式：直接 new Function，无隔离、无超时保护（只用于自己信任的策略）
+    const ctx = R.createContext({ map, physics: E.PHYS, helpers: E.helpers, seed, dt: E.DT, debug: !!opts.debug });
+    const api = R.createApi(ctx);
+    const stub = R.makeConsoleStub(ctx);
+    let lib = null;
     try {
       lib = new Function('console', R.wrapSource(entry.code))(stub);
       if (!lib || typeof lib.onTick !== 'function') { stats.errors++; stats.firstErrors.push('没有找到 onTick 函数'); lib = null; }
     } catch (e) {
       stats.errors++; stats.firstErrors.push('语法/加载错误: ' + e.message);
     }
-  } else {
-    try {
-      const loader = new vm.Script('(function(console){' + R.wrapSource(entry.code) + '\n})', { filename: entry.name + '.js' });
-      lib = loader.runInContext(context, { timeout: 1000 })(stub);
-      if (!lib || typeof lib.onTick !== 'function') { stats.errors++; stats.firstErrors.push('没有找到 onTick 函数'); lib = null; }
-      else {
-        context.__lib = { onTick: lib.onTick, onStart: lib.onStart };
-        callScript = new vm.Script('__out = __lib.onTick(__me, __world, __api)', { filename: entry.name + '.tick.js' });
-      }
-    } catch (e) {
-      stats.errors++;
-      stats.firstErrors.push('语法/加载错误: ' + e.message);
-    }
-  }
-  return {
-    stats,
-    logs,
-    entry,
-    onStart() {
-      if (!lib || !lib.onStart) return;
-      try {
-        if (opts.fast) lib.onStart(api);
-        else { context.__me = null; context.__world = null; new vm.Script('__lib.onStart && __lib.onStart(__api)').runInContext(context, { timeout: Math.max(opts.timeout, 200) }); }
-      } catch (e) { stats.errors++; if (stats.firstErrors.length < 3) stats.firstErrors.push('onStart: ' + e.message); }
-    },
-    resetMap(newMap) { R.setMap(ctx, newMap); },
-    think(view) {
-      if (!lib) return null;
-      R.prepareTick(ctx, view.me, view.world);
-      const world = R.buildWorld(ctx, view);
-      if (opts.fast) {
+    return {
+      stats, logs, entry,
+      onStart() {
+        if (!lib || !lib.onStart) return;
+        try { lib.onStart(api); } catch (e) { stats.errors++; if (stats.firstErrors.length < 3) stats.firstErrors.push('onStart: ' + e.message); }
+      },
+      resetMap(newMap) { R.setMap(ctx, newMap); },
+      think(view) {
+        if (!lib) return null;
+        R.prepareTick(ctx, view.me, view.world);
+        const world = R.buildWorld(ctx, view);
         const t0 = performance.now();
         try { return lib.onTick(view.me, world, api); }
         catch (e) { stats.errors++; if (stats.firstErrors.length < 3) stats.firstErrors.push(e.message); return null; }
         finally { const ms = performance.now() - t0; stats.calls++; stats.totalMs += ms; if (ms > stats.maxMs) stats.maxMs = ms; }
-      }
-      context.__me = view.me; context.__world = world;
+      },
+    };
+  }
+  const sb = createVmStrategy(entry, map, seed, { timeout: opts.timeout, debug: !!opts.debug });
+  if (sb.loadError) { stats.errors++; stats.firstErrors.push('语法/加载错误: ' + sb.loadError); }
+  return {
+    stats, logs, entry,
+    onStart() {
+      if (!sb.loaded) return;
+      const r = sb.onStart();
+      if (r.error) { stats.errors++; if (stats.firstErrors.length < 3) stats.firstErrors.push('onStart: ' + r.error); }
+    },
+    resetMap(newMap) {
+      const r = sb.resetMap(newMap);
+      if (r.error) { stats.errors++; if (stats.firstErrors.length < 3) stats.firstErrors.push('resetMap: ' + r.error); }
+    },
+    think(view) {
+      if (!sb.loaded || !view) return null;
       const t0 = performance.now();
-      try {
-        callScript.runInContext(context, { timeout: opts.timeout });
-      } catch (e) {
-        if (/timed out/i.test(String(e && e.message))) stats.timeouts++; else { stats.errors++; if (stats.firstErrors.length < 3) stats.firstErrors.push(e.message); }
-        return null;
-      } finally {
-        const ms = performance.now() - t0;
-        stats.calls++; stats.totalMs += ms; if (ms > stats.maxMs) stats.maxMs = ms;
-      }
-      return context.__out;
+      const r = sb.think(view);
+      const ms = performance.now() - t0;
+      stats.calls++; stats.totalMs += ms; if (ms > stats.maxMs) stats.maxMs = ms;
+      if (r.timeout) stats.timeouts++;
+      else if (r.error) { stats.errors++; if (stats.firstErrors.length < 3) stats.firstErrors.push(r.error); }
+      return r.action;
     },
   };
 }
@@ -196,6 +170,7 @@ function runMatch(entries, opts, seed) {
     const actions = new Array(state.tanks.length);
     for (let i = 0; i < state.tanks.length; i++) {
       const t = state.tanks[i];
+      if (!t.alive) { actions[i] = null; continue; }
       actions[i] = brains[i].think(E.getView(state, t.id));
     }
     E.step(state, actions);

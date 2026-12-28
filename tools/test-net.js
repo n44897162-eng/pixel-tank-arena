@@ -13,6 +13,7 @@
 const { spawn } = require('child_process');
 const path = require('path');
 const http = require('http');
+const net = require('net');
 
 const ROOT = path.join(__dirname, '..');
 const PORT = parseInt(process.argv[2], 10) || (18000 + Math.floor(Math.random() * 2000));
@@ -102,11 +103,37 @@ class Client {
 }
 
 function getRaw(rawPath) {
+  return getRawOn(PORT, rawPath);
+}
+function getRawOn(port, rawPath) {
   return new Promise((resolve, reject) => {
-    http.get({ host: '127.0.0.1', port: PORT, path: rawPath }, (res) => {
+    http.get({ host: '127.0.0.1', port, path: rawPath }, (res) => {
       res.resume();
       resolve(res.statusCode);
     }).on('error', reject);
+  });
+}
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+}
+function rawUpgrade(port, headers) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1', () => {
+      const lines = ['GET /ws HTTP/1.1', 'Host: 127.0.0.1:' + port, 'Upgrade: websocket', 'Connection: Upgrade', 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='];
+      for (const [k, v] of Object.entries(headers || {})) lines.push(k + ': ' + v);
+      sock.write(lines.join('\r\n') + '\r\n\r\n');
+    });
+    let data = '';
+    sock.on('data', (d) => {
+      data += d.toString('latin1');
+      if (data.includes('\r\n\r\n')) { sock.destroy(); resolve(data.split('\r\n')[0]); }
+    });
+    sock.on('error', reject);
+    sock.setTimeout(3000, () => { sock.destroy(); resolve('TIMEOUT'); });
   });
 }
 
@@ -167,7 +194,7 @@ function getRaw(rawPath) {
 
     // 准备 → 开局
     B.send({ t: 'ready', on: true });
-    await A.wait((m) => m.t === 'room' && m.room.players.every((p) => p.ready || p.id === roomA.room.hostId), 2000, '全员准备');
+    await A.wait((m) => m.t === 'room' && m.room.players.length === 2 && m.room.players.every((p) => p.ready || p.id === roomA.room.hostId), 2000, '全员准备');
     A.send({ t: 'start' });
     const startA = await A.wait((m) => m.t === 'start', 3000, 'start');
     const startB = await B.wait((m) => m.t === 'start', 3000, 'start');
@@ -293,6 +320,130 @@ function getRaw(rawPath) {
     // 静态文件越界防护
     const bad = await getRaw('/..%2f..%2fpackage.json');
     ok('静态文件路径穿越被拒绝', bad === 403 || bad === 404, 'HTTP ' + bad);
+
+    // 敏感路径过滤：先规范化再匹配，尾部 /. 不能绕过
+    const pkgPlain = await getRaw('/package.json');
+    const pkgDot = await getRaw('/package.json/.');
+    const gitignoreDot = await getRaw('/.gitignore/.');
+    const gitHead = await getRaw('/.git/HEAD');
+    const indexOk = await getRaw('/index.html');
+    ok('/package.json 返回 404', pkgPlain === 404, 'HTTP ' + pkgPlain);
+    ok('/package.json/. 不能绕过敏感路径过滤（404）', pkgDot === 404, 'HTTP ' + pkgDot);
+    ok('/.gitignore/. 不能绕过敏感路径过滤（404）', gitignoreDot === 404, 'HTTP ' + gitignoreDot);
+    ok('/.git/HEAD 返回 404', gitHead === 404, 'HTTP ' + gitHead);
+    ok('/index.html 正常返回 200', indexOk === 200, 'HTTP ' + indexOk);
+
+    // tools/serve.js：畸形 URL 返回 400 且进程不崩溃；敏感路径同样 404
+    const servePort = await freePort();
+    const serveChild = spawn(process.execPath, [path.join(__dirname, 'serve.js'), String(servePort)], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+    let serveExited = false;
+    serveChild.on('exit', () => { serveExited = true; });
+    let serveReady = false;
+    for (let i = 0; i < 50 && !serveReady; i++) {
+      try { serveReady = (await getRawOn(servePort, '/index.html')) === 200; } catch (e) { /* 还没起来 */ }
+      if (!serveReady) await sleep(100);
+    }
+    ok('serve.js 启动并返回首页', serveReady);
+    if (serveReady) {
+      const sBad = await getRawOn(servePort, '/%');
+      const sBad2 = await getRawOn(servePort, '/%E0%A4%A');
+      const sGit = await getRawOn(servePort, '/.git/HEAD');
+      const sPkg = await getRawOn(servePort, '/package.json');
+      const sPkgDot = await getRawOn(servePort, '/package.json/.');
+      ok('serve.js 畸形 URL /% 返回 400', sBad === 400, 'HTTP ' + sBad);
+      ok('serve.js 畸形 URL /%E0%A4%A 返回 400', sBad2 === 400, 'HTTP ' + sBad2);
+      ok('serve.js 拒绝 /.git/HEAD', sGit === 404, 'HTTP ' + sGit);
+      ok('serve.js 拒绝 /package.json 与 /package.json/.', sPkg === 404 && sPkgDot === 404, 'HTTP ' + sPkg + '/' + sPkgDot);
+      await sleep(150);
+      ok('serve.js 遇到畸形 URL 后进程仍存活', !serveExited);
+    }
+    try { serveChild.kill(); } catch (e) { /* 忽略 */ }
+    await sleep(100);
+
+    // WebSocket 升级校验：版本、Origin、消息上限
+    const wsMod = require(path.join(__dirname, 'net', 'ws.js'));
+    ok('WebSocket 单条消息上限降到 64KB', wsMod.MAX_MESSAGE === 64 * 1024, String(wsMod.MAX_MESSAGE));
+    const upNoVer = await rawUpgrade(PORT, {});
+    const upBadVer = await rawUpgrade(PORT, { 'Sec-WebSocket-Version': '8' });
+    const upEvilOrigin = await rawUpgrade(PORT, { 'Sec-WebSocket-Version': '13', Origin: 'http://evil.example' });
+    const upSameOrigin = await rawUpgrade(PORT, { 'Sec-WebSocket-Version': '13', Origin: 'http://127.0.0.1:' + PORT });
+    ok('缺少 Sec-WebSocket-Version 返回 426', /^HTTP\/1\.1 426/.test(upNoVer), upNoVer);
+    ok('错误 Sec-WebSocket-Version 返回 426', /^HTTP\/1\.1 426/.test(upBadVer), upBadVer);
+    ok('跨站 Origin 升级被拒绝（403）', /^HTTP\/1\.1 403/.test(upEvilOrigin), upEvilOrigin);
+    ok('同源 Origin 升级成功（101）', /^HTTP\/1\.1 101/.test(upSameOrigin), upSameOrigin);
+
+    // 观战者不能接任房主；无真人时 start 返回 err；真人加入后补位房主
+    const H1 = new Client('房主H', 'tok-h1');
+    const S1 = new Client('观战S', 'tok-s1');
+    await H1.connect();
+    await S1.connect();
+    H1.send({ t: 'create', settings: { mode: 'survival', mapSize: 'small', tankCount: 2, rounds: 1, roundTime: 15, items: false, lava: false, lavaSpeed: 1, seed: 5 } });
+    const hRoom = await H1.wait((m) => m.t === 'room', 2000, 'H1 建房');
+    const hCode = hRoom.room.code;
+    S1.send({ t: 'join', code: hCode, spectator: true });
+    const sRoom = await S1.wait((m) => m.t === 'room', 2000, 'S1 观战加入');
+    ok('观战者加入后不是房主', sRoom.room.youAreHost === false && sRoom.room.youAreSpectator === true);
+    H1.send({ t: 'leave' });
+    const sAfter = await S1.wait((m) => m.t === 'room' && m.room.players.length === 1 && m.room.players[0].spec === true, 2000, '房主离开后的房间');
+    ok('房主离开后观战者不接任房主（hostId=0）', sAfter.room.youAreHost === false && sAfter.room.hostId === 0, JSON.stringify({ hostId: sAfter.room.hostId, youAreHost: sAfter.room.youAreHost }));
+    S1.send({ t: 'start' });
+    const sErr = await S1.wait((m) => m.t === 'err', 2000, '观战者 start 被拒');
+    ok('观战者房主 start 返回 err（不再静默失败）', !!sErr && /房主|观战|真人/.test(sErr.msg || ''), sErr && sErr.msg);
+    const H2 = new Client('真人H2', 'tok-h2');
+    await H2.connect();
+    H2.send({ t: 'join', code: hCode });
+    const h2Room = await H2.wait((m) => m.t === 'room', 2000, 'H2 加入');
+    ok('真人加入无房主的房间后补位成为房主', h2Room.room.youAreHost === true, JSON.stringify({ hostId: h2Room.room.hostId, youAreHost: h2Room.room.youAreHost }));
+    H2.send({ t: 'start' });
+    const h2Start = await H2.wait((m) => m.t === 'start', 3000, 'H2 开局');
+    ok('补位房主可以正常开始对局', !!h2Start);
+    H2.close();
+    S1.close();
+
+    // BUILTIN_BY_ID 原型链键过滤
+    const P1 = new Client('原型P', 'tok-p1');
+    await P1.connect();
+    P1.send({ t: 'create', settings: { mode: 'survival', mapSize: 'small', tankCount: 2, rounds: 1, roundTime: 15, items: false, lava: false, lavaSpeed: 1, seed: 6, ai: ['constructor', '__proto__', 'toString'] } });
+    const pRoom = await P1.wait((m) => m.t === 'room', 2000, '原型键建房');
+    ok('AI 列表里的原型链键全部被过滤', Array.isArray(pRoom.room.settings.ai) && pRoom.room.settings.ai.length === 0, JSON.stringify(pRoom.room.settings.ai));
+    P1.send({ t: 'ai', ids: ['constructor', '__proto__', 'toString', 'hunter'] });
+    const pRoom2 = await P1.wait((m) => m.t === 'room' && m.room.settings.ai.length === 1, 2000, 'AI 设置更新');
+    ok('AI 列表只保留合法内置策略 hunter', pRoom2.room.settings.ai[0] === 'hunter', JSON.stringify(pRoom2.room.settings.ai));
+    P1.send({ t: 'start' });
+    const pStart = await P1.wait((m) => m.t === 'start', 3000, '原型键开局');
+    const pSnap = await P1.wait((m) => m.t === 'snap', 2000, '原型键快照');
+    ok('含原型键的 AI 设置仍能正常开局并模拟', !!pStart && !!pSnap && pSnap.tanks.length === 2, pStart ? '' : '没有 start');
+    P1.close();
+
+    // 决胜时刻 wallsOpen 后广播新地图（open=true，只剩 4 面边界墙）
+    const W1 = new Client('决胜W1', 'tok-w1');
+    const W2 = new Client('决胜W2', 'tok-w2');
+    await W1.connect();
+    await W2.connect();
+    W1.send({ t: 'create', settings: { mode: 'survival', mapSize: 'small', tankCount: 10, rounds: 1, roundTime: 15, items: false, lava: true, lavaSpeed: 1, seed: 4242 } });
+    const wRoom = await W1.wait((m) => m.t === 'room', 2000, 'wallsOpen 建房');
+    const wCode = wRoom.room.code;
+    W2.send({ t: 'join', code: wCode });
+    await W2.wait((m) => m.t === 'room', 2000, 'wallsOpen 加入');
+    W2.send({ t: 'ready', on: true });
+    await W1.wait((m) => m.t === 'room' && m.room.players.length === 2 && m.room.players.every((p) => p.ready || p.id === wRoom.room.hostId), 2000, 'wallsOpen 准备');
+    W1.send({ t: 'start' });
+    await W1.wait((m) => m.t === 'start', 3000, 'wallsOpen 开局');
+    const wMap1 = await W1.wait((m) => m.t === 'map', 2000, 'wallsOpen 初始地图');
+    ok('wallsOpen 测试房初始地图有内墙', wMap1.map.walls.length > 4, 'walls=' + wMap1.map.walls.length);
+    const wMover = setInterval(() => {
+      const cx = wMap1.map.width / 2, cy = wMap1.map.height / 2;
+      W1.send({ t: 'in', x: cx, y: cy, fire: false });
+      W2.send({ t: 'in', x: cx, y: cy, fire: false });
+    }, 50);
+    let wMap2 = null;
+    try {
+      wMap2 = await W1.wait((m) => m.t === 'map' && m.map && m.map.open === true, 16000, 'wallsOpen 地图广播');
+    } catch (e) { /* 超时由下面的 ok 记录失败 */ }
+    clearInterval(wMover);
+    ok('wallsOpen 后广播新地图（open=true，只剩 4 面边界墙）', !!wMap2 && wMap2.map.open === true && wMap2.map.walls.length === 4, wMap2 ? JSON.stringify({ open: wMap2.map.open, walls: wMap2.map.walls.length }) : '超时');
+    W1.close();
+    W2.close();
 
     A.close();
     console.log('\n联机自检：' + passed + ' 项通过，' + failed + ' 项失败');

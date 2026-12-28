@@ -611,15 +611,18 @@ node tools/test-docs.js       # 校验本文档的数字/字段/api 与代码一
 
 ## 9. 沙箱限制与判罚
 
-策略运行在隔离的沙箱里（浏览器是每辆坦克一个 Web Worker，本地模拟器是 `vm` 上下文）：
+浏览器里 1–80 辆坦克的策略各自运行在独立的 Web Worker 中（超过 80 辆改用内置简易 AI，不再执行策略代码）：
 
-- **不能**联网：`fetch` / `XMLHttpRequest` / `WebSocket` / `importScripts` 都不可用（调用会报错，报错计入错误次数）。
-- **不能**读写文件、不能开新的 Worker / 子线程、不能用 `indexedDB` / `caches`。
-- **不能**访问页面 DOM（看不到 canvas，也改不了页面）。
+- **不能**联网：Worker 内 `fetch` / `XMLHttpRequest` / `WebSocket` / `EventSource` / `importScripts` / `WebTransport` / `RTCPeerConnection` 都被禁用（调用会报错，报错计入错误次数）；页面 CSP 同时限制外部脚本与连接。
+- **不能**读写文件、不能开新的 Worker / 子线程、不能用 `indexedDB` / `caches` / `BroadcastChannel`。
+- **不能**访问页面 DOM（看不到 canvas，也改不了页面）；Worker 的 `postMessage` / `onmessage` 在初始化后锁定，主线程只接受合法形状与上限内的动作/调试/日志数据。
 - 只有 `console.log / info / warn / error` 会被转发出来（每 tick 最多 6 条）。
 - 单次 onTick 超过 150 毫秒 → 记一次超时；**连续 3 次**超时（约 450ms）才永久停用（“策略已终止”），不再调用。
 - 累计报错 150 次 → 停用（之前每 tick 只报错不会打断对局）。
 - 死循环、阻塞式等待（`while(true)`、巨大的循环）会被超时机制杀掉；不要用。
+- 浏览器不支持 Worker 或 Worker 创建失败时，才会降级到主线程直接执行（没有沙箱与超时保护）；正常浏览器不会走这条路径。
+
+命令行工具（`tools/simulate.js` 与 `tools/server.js` 的机器人）在加固后的 Node `vm` 上下文里执行策略：宿主不向上下文传任何对象/函数（只传 JSON 字符串），上下文禁用 `eval` / `new Function` 与 wasm，并有超时保护；`simulate.js --fast` 会关闭沙箱与超时，只应用于自己信任的策略。**注意：Node `vm` 不是操作系统级安全边界**，不要用它运行来源不可信的策略文件；不可信策略请放到独立进程、容器或低权限用户下运行。
 
 被判停用的坦克仍然在场上（不会消失），但不再行动，排行榜上会显示 ⚠ / ⛔ 标记。
 

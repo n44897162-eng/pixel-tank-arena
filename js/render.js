@@ -189,7 +189,7 @@ function createTankRenderer(opts) {
     }
   }
   let dustWalls = null;   // 等待扬灰的隔墙（由主界面在引擎拆墙之前交过来）
-  function crumble(walls) { dustWalls = walls; }
+  function crumble(walls) { dustWalls = Array.isArray(walls) ? walls.slice() : null; }
   function dustWall() {
     const walls = dustWalls; dustWalls = null;
     if (!walls) return;
@@ -462,8 +462,10 @@ function createTankRenderer(opts) {
       if (kind === 'missile') {
         g.save(); g.translate(x, y); g.rotate(b.angle); g.drawImage(spr, -3, -3); g.restore();
       } else {
+        const vx = Number.isFinite(b.vx) ? b.vx : 0;
+        const vy = Number.isFinite(b.vy) ? b.vy : 0;
         g.globalAlpha = 0.35;
-        g.drawImage(spr, Math.round(x - b.vx / 60 - spr.width / 2), Math.round(y - b.vy / 60 - spr.height / 2));
+        g.drawImage(spr, Math.round(x - vx / 60 - spr.width / 2), Math.round(y - vy / 60 - spr.height / 2));
         g.globalAlpha = 1;
         g.drawImage(spr, x - spr.width / 2, y - spr.height / 2);
       }

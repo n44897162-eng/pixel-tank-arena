@@ -31,19 +31,40 @@ const TICK = 30;                                  // 服务器模拟频率（与
 const SNAPSHOT_EVERY = 2;                         // 每 2 个 tick 发一次快照
 const SNAPSHOT_HZ = TICK / SNAPSHOT_EVERY;        // = 15Hz
 const STATS_EVERY_MS = 300;                       // 统计/效果明细 3.3Hz
-const MSG_BUDGET = 120;                           // 每个连接每秒最多处理的消息数
+const MSG_BUDGET = 60;                            // 每个连接每秒最多处理的消息数（输入 30Hz + 聊天/心跳留余量）
 const ROOM_IDLE_MS = 20 * 60 * 1000;              // 空房间/结束后房间保留时长
 const MAX_EVENTS = 80;                            // 单次快照最多携带的事件数
 
 function loadConfig() {
   const defaults = { port: 8931, host: '0.0.0.0', name: '像素坦克竞技场 · 联机服务器', maxRooms: 30, maxPlayersPerRoom: 8, maxSpectatorsPerRoom: 12, roomIdleMs: ROOM_IDLE_MS };
+  const toInt = (v, lo, hi, d) => {
+    const n = Math.floor(Number(v));
+    return Number.isFinite(n) && n >= lo && n <= hi ? n : d;
+  };
   let file = {};
-  try { file = JSON.parse(fs.readFileSync(path.join(__dirname, 'server.config.json'), 'utf8')); } catch (e) { /* 没有配置文件就用默认值 */ }
-  const cfg = Object.assign(defaults, file);
-  if (process.argv[2]) cfg.port = Number(process.argv[2]) || cfg.port;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(__dirname, 'server.config.json'), 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) file = parsed;
+  } catch (e) { /* 没有配置文件就用默认值 */ }
+  const cfg = Object.assign({}, defaults, file);
+  cfg.port = toInt(cfg.port, 1, 65535, defaults.port);
+  cfg.host = typeof cfg.host === 'string' && cfg.host.trim() ? cfg.host.trim() : defaults.host;
+  cfg.name = typeof cfg.name === 'string' && cfg.name.trim() ? cfg.name.trim().slice(0, 80) : defaults.name;
+  cfg.maxRooms = toInt(cfg.maxRooms, 1, 1000, defaults.maxRooms);
+  cfg.maxPlayersPerRoom = toInt(cfg.maxPlayersPerRoom, 1, 300, defaults.maxPlayersPerRoom);
+  cfg.maxSpectatorsPerRoom = toInt(cfg.maxSpectatorsPerRoom, 0, 300, defaults.maxSpectatorsPerRoom);
+  const idleMs = Number(cfg.roomIdleMs);
+  cfg.roomIdleMs = typeof cfg.roomIdleMs !== 'boolean' && Number.isFinite(idleMs) && idleMs > 0 ? idleMs : defaults.roomIdleMs;
+  if (process.argv[2]) {
+    const p = Number(process.argv[2]);
+    if (Number.isInteger(p) && p >= 1 && p <= 65535) cfg.port = p;
+  }
   if (process.argv[3]) cfg.host = process.argv[3];
   // 自检用：用环境变量把空闲回收时间调短，避免测一次要等 20 分钟
-  if (process.env.PTA_ROOM_IDLE_MS) cfg.roomIdleMs = Math.max(100, Number(process.env.PTA_ROOM_IDLE_MS) || 0);
+  if (process.env.PTA_ROOM_IDLE_MS) {
+    const v = Number(process.env.PTA_ROOM_IDLE_MS);
+    if (Number.isFinite(v) && v > 0) cfg.roomIdleMs = Math.max(100, v);
+  }
   return cfg;
 }
 
@@ -52,7 +73,7 @@ const engine = require(path.join(ROOT, 'js', 'engine.js'))();
 const runtime = require(path.join(ROOT, 'js', 'runtime.js'))();
 runtime.useEngine(engine);
 const BUILTINS = loadBuiltins();
-const BUILTIN_BY_ID = {};
+const BUILTIN_BY_ID = Object.create(null);
 for (const b of BUILTINS) BUILTIN_BY_ID[b.id] = b;
 const BUILTIN_LIST = BUILTINS.map((b) => ({ id: b.id, name: b.name, author: b.author || 'AI' }));
 
@@ -88,12 +109,22 @@ const server = http.createServer((req, res) => {
     try { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('400 Bad Request'); } catch (e2) { /* 连接可能已断开 */ }
   }
 });
+server.headersTimeout = 15000;
+server.requestTimeout = 30000;
+server.on('clientError', (err, socket) => {
+  try {
+    if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    else socket.destroy();
+  } catch (e) { /* 忽略 */ }
+});
 
 // “绝对不对外”的静态路径：泄露的是仓库历史和服务器细节，不是游戏资源。
 // 注意不要屏蔽 docs/——README 里的截图和 AI 策略说明就放在那儿，是需要公开的。
 const SENSITIVE = /(^|\/)(\.git|\.github|\.vscode|\.idea|node_modules)(\/|$)|(^|\/)(\.gitignore|\.gitattributes|package\.json|package-lock\.json|server\.config\.json)$|\.local\.json$/i;
 function isSensitivePath(rel) {
-  const p = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  let p = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+  // Windows 会忽略路径段末尾的点和空格（package.json. 等价于 package.json），匹配前统一去掉
+  p = p.split('/').map((seg) => seg.replace(/[. ]+$/, '')).join('/');
   return SENSITIVE.test(p);
 }
 
@@ -112,11 +143,12 @@ function serveStatic(req, res) {
   catch (e) { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('400 Bad Request'); return; }
   if (rel === '/' || rel === '') rel = '/index.html';
   if (rel.includes('\0')) { res.writeHead(400); res.end('400 Bad Request'); return; }
-  // 敏感路径不进静态目录：仓库元数据（.git 可还原全部历史、泄露远端地址）、
-  // 服务器配置、CI 与编辑器目录、依赖目录都只 404（不泄露“存在但被拒”这个信息）
-  if (isSensitivePath(rel)) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('404 Not Found'); return; }
+  // 先规范化路径，再按“相对仓库根的规范路径”做敏感路径匹配：
+  // 否则 /package.json/. 这类尾部 /. 能绕过按 $ 结尾的规则，normalize 后却会读到真实文件。
   const file = path.normalize(path.join(ROOT, rel));
   if (file !== ROOT && !file.startsWith(ROOT + path.sep)) { res.writeHead(403); res.end('Forbidden'); return; }
+  const relNorm = path.relative(ROOT, file).replace(/\\/g, '/');
+  if (isSensitivePath(relNorm)) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('404 Not Found'); return; }
   fs.readFile(file, (err, data) => {
     if (err) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('404 Not Found: ' + rel); return; }
     res.writeHead(200, {
@@ -169,7 +201,7 @@ function sanitizeSettings(s) {
     roundTime: mode === 'score' ? 90 : clamp(num(src.roundTime) || 60, 15, 600),
     duration: clamp(num(src.duration) || 180, 30, 1800),
     scoreCap: clamp(int(src.scoreCap) || 0, 0, 999),
-    ai: Array.isArray(src.ai) ? src.ai.filter((id) => typeof id === 'string' && BUILTIN_BY_ID[id]).slice(0, 40) : [],
+    ai: Array.isArray(src.ai) ? src.ai.filter((id) => typeof id === 'string' && Object.hasOwn(BUILTIN_BY_ID, id)).slice(0, 40) : [],
   };
 }
 
@@ -179,6 +211,7 @@ const clients = new Map();      // id -> client
 let nextClientId = 1;
 
 function send(client, obj) { if (client && client.ws && !client.ws.closed) client.ws.send(obj); }
+function sendRaw(client, text) { if (client && client.ws && !client.ws.closed) client.ws.sendRaw(text); }
 
 // 同一票据（token）的另一条存活连接：立刻下线，腾出座位/房间设置权限。
 // onlyRoom 传入时只处理位于该房间的那条连接（join 场景），否则处理全部（hello 场景）。
@@ -202,7 +235,7 @@ function kickPreviousConnection(client, token, onlyRoom) {
       }
       room.memberIds = room.memberIds.filter((id) => id !== other.id);
       if (room.hostId === other.id) {
-        const next = connectedClients(room)[0];
+        const next = connectedClients(room).filter((c) => !c.spectator)[0];
         room.hostId = next ? next.id : 0;
         room.hostName = next ? next.name : '';
       }
@@ -229,7 +262,10 @@ function connectedClients(room) {
   }
   return out;
 }
-function broadcast(room, obj) { for (const c of connectedClients(room)) send(c, obj); }
+function broadcast(room, obj) {
+  const text = JSON.stringify(obj);
+  for (const c of connectedClients(room)) sendRaw(c, text);
+}
 function roomInfo(room, forClient) {
   const humans = connectedClients(room);
   return {
@@ -266,9 +302,9 @@ function leaveRoom(client, reason) {
       room.pendingEvents.push({ type: 'netLeave', name: client.name, bot: seat.botName });
     }
   }
-  // 房主离开：顺位交给下一个人
+  // 房主离开：顺位交给下一个真人（观战者不能接任房主）
   if (room.hostId === client.id) {
-    const next = connectedClients(room)[0];
+    const next = connectedClients(room).filter((c) => !c.spectator)[0];
     room.hostId = next ? next.id : 0;
     room.hostName = next ? next.name : '';
   }
@@ -293,6 +329,7 @@ function takeOverWithBot(room, tankId) {
   if (!entry) return '';
   const bot = createBot(entry, state.map, (state.config.seed ^ ((idx + 1) * 0x9e3779b9)) >>> 0, { timeout: 120 });
   room.bots[tankId] = bot;
+  if (room.botLast) room.botLast[tankId] = null;
   bot.onStart();
   return bot.name;
 }
@@ -316,10 +353,12 @@ function seatSendStart(c, room, seat) {
 
 function startMatch(room) {
   const humans = connectedClients(room).filter((c) => !c.spectator).slice(0, room.settings.tankCount);
-  if (!humans.length) return;
+  if (!humans.length) return false;
   const s = room.settings;
   const total = Math.max(2, s.tankCount);
-  const picks = shuffle(s.ai && s.ai.length ? s.ai.map((id) => BUILTIN_BY_ID[id]).filter(Boolean) : BUILTINS);
+  const picks = shuffle(s.ai && s.ai.length
+    ? s.ai.filter((id) => Object.hasOwn(BUILTIN_BY_ID, id)).map((id) => BUILTIN_BY_ID[id])
+    : BUILTINS);
   const names = {};
   const tankCfgs = humans.map((c) => ({ name: c.name, author: '玩家' }));
   const botEntries = [];
@@ -370,6 +409,7 @@ function startMatch(room) {
     }
     const bot = createBot(entry, state.map, (seed ^ ((humans.length + k + 1) * 0x9e3779b9)) >>> 0, { timeout: 120 });
     room.bots[t.id] = bot;
+    room.botLast[t.id] = null;
     bot.onStart();
     room.seats.push({ clientId: 0, name: t.name, tankId: t.id, botName: bot.name });
   });
@@ -379,11 +419,16 @@ function startMatch(room) {
   }
   pushRoomInfo(room);
   pushRoomList();
+  return true;
 }
 
 // ------------------------------------------------------------------ 模拟
 const HUMAN_DEADZONE = 12;
-const SWARM_TANKS = 80;      // 超过这个数量：不跑策略沙箱，改用内置简易 AI（与浏览器一致）
+// 超过这个数量：不跑策略沙箱，改用内置简易 AI。
+// 服务端所有房间共用同一个事件循环，阈值比浏览器端（80）低得多，避免 30 辆以上房间拖慢全部玩家。
+const SWARM_TANKS = 30;
+const BOT_BUDGET_MS = 12;    // 单 tick 花在机器人策略上的时间预算（超过后其余机器人复用上次动作）
+const CONTROL_EVENTS = new Set(['roundStart', 'wallsOpen', 'roundEnd', 'matchEnd', 'kill', 'netLeave', 'netReconnect']);
 
 function humanAction(state, tank, input) {
   // 注意：JSON 里 NaN 会变成 null，而 isFinite(null) === true。必须严格要求 number，
@@ -434,17 +479,40 @@ function swarmAction(state, t) {
   return { move, turn, fire: ad < 0.16 && dist < 480 };
 }
 
+function queueEvents(room, evs) {
+  const pending = room.pendingEvents;
+  // 控制事件优先：队列满时挤掉最旧的装饰性事件，保证 roundStart / wallsOpen / roundEnd / matchEnd / kill 不丢
+  for (const ev of evs) {
+    if (!CONTROL_EVENTS.has(ev.type)) continue;
+    if (pending.length >= MAX_EVENTS) {
+      const idx = pending.findIndex((e) => !CONTROL_EVENTS.has(e.type));
+      if (idx < 0) break;
+      pending.splice(idx, 1);
+    }
+    pending.push(ev);
+  }
+  for (const ev of evs) {
+    if (CONTROL_EVENTS.has(ev.type)) continue;
+    if (pending.length >= MAX_EVENTS) break;
+    pending.push(ev);
+  }
+}
+
 function simulate(room) {
   const state = room.state;
+  if (!state || room.phase !== 'playing') return;
+  if (state.over) { finishMatch(room); return; }
   const actions = new Array(state.tanks.length);
-  const many = state.tanks.length > 60;               // 大场面：机器人分帧思考
-  const stride = 3;
+  const many = state.tanks.length > 16;               // 大场面：机器人分帧思考
+  const stride = many ? 2 : 1;
+  const botStart = performance.now();
   // 座位索引：每 tick 对每个坦克 find 一遍是 O(n²)，300 辆时很可观。
   // 每 tick 重建一次 Map 是 O(n)，比 find 便宜得多，也不用担心“座位变了忘了标脏”。
   const seatByTank = new Map();
   for (const s of room.seats) if (s.clientId) seatByTank.set(s.tankId, s);
   for (let i = 0; i < state.tanks.length; i++) {
     const t = state.tanks[i];
+    if (!t.alive) { actions[i] = null; continue; }     // 阵亡坦克不再调用策略（淘汰赛不复活；混战复活等待期也不思考）
     const seat = seatByTank.get(t.id);
     if (seat) {
       const c = clients.get(seat.clientId);
@@ -456,13 +524,17 @@ function simulate(room) {
     } else {
       const bot = room.bots[t.id];
       if (!bot) { actions[i] = null; continue; }
-      if (many && (state.tick + t.id) % stride !== 0 && room.botLast[t.id] !== undefined) {
-        actions[i] = room.botLast[t.id];
-      } else {
-        const act = bot.think(engine.getView(state, t.id));
-        room.botLast[t.id] = act;
-        actions[i] = act;
+      const cached = room.botLast[t.id];
+      const due = !many || (state.tick + t.id) % stride === 0 || cached === undefined;
+      if (!due) { actions[i] = cached; continue; }
+      // 单 tick 预算：超过预算后其余机器人复用上次动作，把思考摊到后续 tick，避免 >33ms 的事件循环卡顿
+      if (many && cached !== undefined && performance.now() - botStart > BOT_BUDGET_MS) {
+        actions[i] = cached;
+        continue;
       }
+      const act = bot.think(engine.getView(state, t.id));
+      room.botLast[t.id] = act;
+      actions[i] = act;
     }
   }
   engine.step(state, actions);
@@ -478,18 +550,18 @@ function simulate(room) {
         for (const bot of Object.values(room.bots)) { bot.resetMap(state.map); bot.onStart(); }
         broadcast(room, { t: 'map', map: mapJSON(state.map) });
       } else if (ev.type === 'wallsOpen') {
+        // 决胜时刻隔墙全部消失：机器人换图，客户端也要收到新地图（否则还在画/撞已拆掉的墙）
         for (const bot of Object.values(room.bots)) bot.resetMap(state.map);
+        broadcast(room, { t: 'map', map: mapJSON(state.map) });
       }
     }
-    for (const ev of evs) {
-      if (room.pendingEvents.length >= MAX_EVENTS) break;
-      room.pendingEvents.push(ev);
-    }
-    if (state.over) finishMatch(room);
+    queueEvents(room, evs);
   }
+  if (state.over) finishMatch(room);
 }
 
 function finishMatch(room) {
+  if (room.phase === 'ended') return;
   room.phase = 'ended';
   const state = room.state;
   room.result = {
@@ -498,6 +570,8 @@ function finishMatch(room) {
     standings: state.result ? state.result.standings : engine.getStandings(state),
     env: room.env,
   };
+  room.bots = {};
+  room.botLast = {};
   broadcast(room, { t: 'over', result: room.result });
   // 结算后再补一份完整快照，客户端可以把最后一帧画完
   sendSnapshot(room, true);
@@ -522,7 +596,7 @@ function tankRow(t) {
 }
 
 function sendSnapshot(room, force) {
-  if (!room.state || room.phase !== 'playing' && room.phase !== 'ended') return;
+  if (!room.state || (room.phase !== 'playing' && room.phase !== 'ended')) return;
   const state = room.state;
   const z = state.zone;
   const snap = {
@@ -541,7 +615,7 @@ function sendSnapshot(room, force) {
     room.pendingEvents = room.pendingEvents.slice(snap.ev.length);
   }
   const payload = JSON.stringify(snap);
-  for (const c of connectedClients(room)) send(c, snap);
+  for (const c of connectedClients(room)) sendRaw(c, payload);
 
   // 统计（击杀/命中/道具）与效果剩余时间：3Hz 就够了，省带宽
   const now = Date.now();
@@ -563,10 +637,11 @@ setInterval(() => {
     if (room.phase !== 'playing' || !room.state) continue;
     if (room.nextTick < now - 250) room.nextTick = now - 250;   // 卡顿后不要疯狂追帧
     let guard = 0;
-    while (now >= room.nextTick && guard < 3) {
+    while (now >= room.nextTick && guard < 3 && room.phase === 'playing') {
       room.nextTick += stepMs;
       guard++;
       try { simulate(room); } catch (e) { console.error('[room ' + room.code + '] 模拟异常：' + e.message); }
+      if (room.phase !== 'playing') break;   // 对局已结束：不要在对局结束后继续追赶模拟
     }
     room.seq++;
     if (now - room.lastSnapAt >= 1000 / SNAPSHOT_HZ) {
@@ -774,13 +849,14 @@ function handleMessage(client, text) {
     case 'start': {
       if (!room || room.phase === 'playing') return;
       if (client.id !== room.hostId) { send(client, { t: 'err', msg: '只有房主能开始对局' }); return; }
+      if (client.spectator) { send(client, { t: 'err', msg: '观战者不能开始对局' }); return; }
       const waiting = connectedClients(room).filter((c) => !c.spectator && c.id !== room.hostId && !c.ready);
       if (waiting.length) {
         send(client, { t: 'err', msg: '还有玩家没准备：' + waiting.map((c) => c.name || ('玩家' + c.id)).join('、') });
         return;
       }
       room.lastTouch = Date.now();
-      startMatch(room);
+      if (!startMatch(room)) { send(client, { t: 'err', msg: '房间里没有可参战的真人玩家' }); return; }
       break;
     }
     case 'in': {
@@ -837,6 +913,14 @@ function lanAddresses() {
   }
   return out;
 }
+
+server.on('error', (e) => {
+  const msg = e && e.code === 'EADDRINUSE' ? `端口 ${CFG.port} 已被占用，请换一个端口或先关闭占用它的程序`
+    : e && e.code === 'EACCES' ? `没有权限监听 ${CFG.host}:${CFG.port}`
+      : (e && e.message ? e.message : String(e));
+  console.error('服务器启动失败：' + msg);
+  process.exit(1);
+});
 
 server.listen(CFG.port, CFG.host, () => {
   console.log('▦ ' + CFG.name + ' 已启动（v' + VERSION + '）');

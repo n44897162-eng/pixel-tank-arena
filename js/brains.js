@@ -5,7 +5,8 @@
  *   - 策略代码编译、运行全部在 Worker 里，报错/死循环不影响主页面；
  *   - 每次 onTick 有硬超时（默认 150ms），超时则终止 Worker 并永久停用该坦克的策略；
  *   - onTick 抛错会被捕获并计数，错误过多同样停用；
- *   - 浏览器不支持 Worker 时自动降级为主线程直跑（无超时保护）。
+ *   - 1–80 辆坦克默认全部使用 Worker；只有浏览器不支持 Worker 或 Worker 创建失败时才降级为主线程直跑
+ *     （无沙箱、无超时保护，见 RULES.md 第 9 节）；超过 80 辆改用简易 AI（不执行策略代码）。
  *
  * 数据流（每个模拟 tick）：
  *   主线程 → worker: { t:'tick', view, debug }        view = engine.getView(...)
@@ -20,31 +21,43 @@
   const MAX_ERRORS = 150;         // 累计报错上限，超过则停用
 
   // ---------------------------------------------------------- Worker 源码
-  // 引擎与运行时都是自包含的函数声明，直接 stringify 后拼进 worker 脚本（Blob URL，file:// 下也可用）
+  // 引擎与运行时都是自包含的函数声明，直接 stringify 后拼进 worker 脚本（Blob URL，file:// 下也可用）。
+  // 整个 worker 逻辑包在 IIFE 里：策略代码用 new Function 在全局作用域执行，看不到闭包里的 ctx/api/lib。
   let _blobUrl = null;
   function workerUrl() {
     if (_blobUrl) return _blobUrl;
     const src =
       '"use strict";\n' +
+      '(function () {\n' +
       'const createTankEngine = (' + createTankEngine.toString() + ');\n' +
       'const createTankRuntime = (' + createTankRuntime.toString() + ');\n' +
       'const E = createTankEngine();\n' +
       'const R = createTankRuntime();\n' +
       'R.useEngine(E);\n' +
       'let ctx = null, api = null, lib = null, stub = null, cfg = null;\n' +
-      // 策略代码与本脚本共用这个 worker 的全局作用域：先堵住联网、存储、再开线程的入口
-      'for (const k of ["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "importScripts", "Worker", "SharedWorker", "indexedDB", "caches"]) {\n' +
-      '  try { self[k] = function () { throw new Error("策略沙箱禁止访问网络或存储：" + k); }; } catch (e) { /* ignore */ }\n' +
+      'const __post = self.postMessage.bind(self);\n' +
+      'try { Object.defineProperty(self, "postMessage", { value: __post, writable: false, configurable: false }); } catch (e) { /* ignore */ }\n' +
+      // 策略代码与本脚本共用这个 worker 的全局作用域：先堵住联网、存储、再开线程的入口（self 与原型都覆盖）
+      'const __blocked = ["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "importScripts", "Worker", "SharedWorker", "indexedDB", "caches", "BroadcastChannel", "WebTransport", "RTCPeerConnection", "navigator"];\n' +
+      'for (const k of __blocked) {\n' +
+      '  const deny = function () { throw new Error("策略沙箱禁止访问网络或存储：" + k); };\n' +
+      '  try { Object.defineProperty(self, k, { value: deny, writable: false, configurable: false }); } catch (e) { try { self[k] = deny; } catch (e2) { /* ignore */ } }\n' +
+      '  let p = Object.getPrototypeOf(self);\n' +
+      '  while (p && p !== Object.prototype) {\n' +
+      '    try { Object.defineProperty(p, k, { value: deny, writable: false, configurable: false }); } catch (e) { try { p[k] = deny; } catch (e2) { /* ignore */ } }\n' +
+      '    p = Object.getPrototypeOf(p);\n' +
+      '  }\n' +
       '}\n' +
       'function mapForRound(round) {\n' +
       '  return E.buildRoundMap(cfg.matchSeed, cfg.cols, cfg.rows, round || 1, cfg.maze);\n' +
       '}\n' +
       'function callStart() {\n' +
       '  if (!lib || !lib.onStart) return;\n' +
-      '  try { lib.onStart(api); } catch (e) { self.postMessage({ t: "error", message: "onStart: " + (e && e.message || e) }); }\n' +
+      '  try { lib.onStart(api); } catch (e) { __post({ t: "error", message: "onStart: " + (e && e.message || e) }); }\n' +
       '}\n' +
-      'self.onmessage = function (ev) {\n' +
-      '  const m = ev.data;\n' +
+      'function __onMsg(ev) {\n' +
+      '  const m = ev && ev.data;\n' +
+      '  if (!m || typeof m !== "object") return;\n' +
       '  try {\n' +
       '    if (m.t === "init") {\n' +
       '      cfg = m;\n' +
@@ -52,9 +65,9 @@
       '      api = R.createApi(ctx);\n' +
       '      stub = R.makeConsoleStub(ctx);\n' +
       '      const res = R.compile(m.code, function (s) { return new Function("console", s)(stub); });\n' +
-      '      if (!res.ok) { self.postMessage({ t: "fatal", message: res.error }); return; }\n' +
+      '      if (!res.ok) { __post({ t: "fatal", message: res.error }); return; }\n' +
       '      lib = { onTick: res.onTick, onStart: res.onStart };\n' +
-      '      self.postMessage({ t: "ready" });\n' +
+      '      __post({ t: "ready" });\n' +
       '      callStart();\n' +
       '    } else if (m.t === "round") {\n' +
       '      if (ctx) { R.setMap(ctx, mapForRound(m.round)); ctx.debug.length = 0; }\n' +
@@ -70,33 +83,72 @@
       '          new Function("TankArena", "module", "exports", "require", "window", "global", "document",\n' +
       '            \'"use strict";\\n\' + m.code)(collector, undefined, undefined, undefined, undefined, undefined);\n' +
       '        } catch (e) {\n' +
-      '          self.postMessage({ t: "checkResult", id: m.id, ok: false, error: String((e && e.message) || e) });\n' +
+      '          __post({ t: "checkResult", id: m.id, ok: false, error: String((e && e.message) || e) });\n' +
       '          return;\n' +
       '        }\n' +
-      '        if (!captured) { self.postMessage({ t: "checkResult", id: m.id, ok: false, error: "文件中没有 TankArena.builtin(...) 调用" }); return; }\n' +
-      '        self.postMessage({ t: "checkResult", id: m.id, ok: true, meta: captured.meta, code: captured.code });\n' +
+      '        if (!captured) { __post({ t: "checkResult", id: m.id, ok: false, error: "文件中没有 TankArena.builtin(...) 调用" }); return; }\n' +
+      '        __post({ t: "checkResult", id: m.id, ok: true, meta: captured.meta, code: captured.code });\n' +
       '        return;\n' +
       '      }\n' +
       '      const res = R.compile(m.code, function (s) { return new Function("console", s)(R.makeConsoleStub(null)); });\n' +
-      '      if (!res.ok) { self.postMessage({ t: "checkResult", id: m.id, ok: false, error: res.error }); return; }\n' +
-      '      self.postMessage({ t: "checkResult", id: m.id, ok: true });\n' +
+      '      if (!res.ok) { __post({ t: "checkResult", id: m.id, ok: false, error: res.error }); return; }\n' +
+      '      __post({ t: "checkResult", id: m.id, ok: true });\n' +
       '    } else if (m.t === "tick") {\n' +
-      '      if (!lib) { self.postMessage({ t: "action", seq: m.seq, action: null, debug: [], logs: [] }); return; }\n' +
+      '      if (!lib) { __post({ t: "action", seq: m.seq, action: null, debug: [], logs: [] }); return; }\n' +
       '      ctx.debugOn = !!m.debug;\n' +
       '      R.prepareTick(ctx, m.view.me, m.view.world);\n' +
       '      const world = R.buildWorld(ctx, m.view);\n' +
       '      let action = null, err = null;\n' +
       '      try { action = lib.onTick(m.view.me, world, api) || null; }\n' +
       '      catch (e) { err = String((e && e.message) || e); }\n' +
-      '      self.postMessage({ t: "action", seq: m.seq, action: action, err: err,\n' +
-      '        debug: ctx.debugOn ? ctx.debug.slice(0, 200) : [], logs: ctx.logs.slice(-8) });\n' +
+      '      __post({ t: "action", seq: m.seq, action: action, err: err,\n' +
+      '        debug: ctx.debugOn ? ctx.debug.slice(0, 200) : [], logs: ctx.logs.slice(-8).map(function (x) { return String(x).slice(0, 500); }) });\n' +
       '    }\n' +
       '  } catch (e) {\n' +
-      '    self.postMessage({ t: "fatal", message: String((e && e.message) || e) });\n' +
+      '    __post({ t: "fatal", message: String((e && e.message) || e) });\n' +
       '  }\n' +
-      '};\n';
+      '}\n' +
+      'self.addEventListener("message", __onMsg);\n' +
+      'try { Object.defineProperty(self, "onmessage", { value: null, writable: false, configurable: false }); } catch (e) { try { self.onmessage = null; } catch (e2) { /* ignore */ } }\n' +
+      '})();\n';
     _blobUrl = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
     return _blobUrl;
+  }
+
+  // ---------------------------------------------------------- 主线程侧消息校验
+  // Worker 与主页面共享策略代码：即使策略篡改 Worker 消息，主线程也只接受合法形状/上限内的数据
+  function sanitizeAction(a) {
+    if (!a || typeof a !== 'object') return null;
+    const move = Number(a.move), turn = Number(a.turn);
+    return {
+      move: Number.isFinite(move) ? Math.max(-1, Math.min(1, move)) : 0,
+      turn: Number.isFinite(turn) ? Math.max(-1, Math.min(1, turn)) : 0,
+      fire: !!a.fire,
+    };
+  }
+  function sanitizeDebug(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+    const str = (v, n) => String(v == null ? '' : v).slice(0, n || 80);
+    for (const d of list.slice(0, 200)) {
+      if (!d || typeof d !== 'object') continue;
+      const t = String(d.t || '');
+      if (t === 'line') out.push({ t, x1: num(d.x1), y1: num(d.y1), x2: num(d.x2), y2: num(d.y2), c: str(d.c, 32) });
+      else if (t === 'circle') out.push({ t, x: num(d.x), y: num(d.y), r: num(d.r), c: str(d.c, 32) });
+      else if (t === 'rect') out.push({ t, x: num(d.x), y: num(d.y), w: num(d.w), h: num(d.h), c: str(d.c, 32) });
+      else if (t === 'point') out.push({ t, x: num(d.x), y: num(d.y), c: str(d.c, 32) });
+      else if (t === 'text') out.push({ t, x: num(d.x), y: num(d.y), s: str(d.s, 120), c: str(d.c, 32) });
+      else if (t === 'path') {
+        const pts = Array.isArray(d.pts) ? d.pts.slice(0, 200).map((p) => ({ x: num(p && p.x), y: num(p && p.y) })) : [];
+        out.push({ t, pts, c: str(d.c, 32) });
+      }
+    }
+    return out;
+  }
+  function sanitizeLogs(list) {
+    if (!Array.isArray(list)) return [];
+    return list.slice(-8).map((x) => String(x == null ? '' : x).slice(0, 500));
   }
 
   // ---------------------------------------------------------- Worker 版大脑
@@ -127,15 +179,16 @@
     }
 
     _onMessage(m) {
+      if (!m || typeof m !== 'object') return;
       if (m.t === 'ready') {
         clearTimeout(this.initTimer);
         this.status = '就绪';
         this._readyResolve();
       } else if (m.t === 'fatal') {
-        this.fail('策略加载失败：' + m.message);
+        this.fail('策略加载失败：' + String(m.message == null ? '' : m.message).slice(0, 500));
       } else if (m.t === 'error') {
         this.errors++;
-        this.error = m.message;
+        this.error = String(m.message == null ? '' : m.message).slice(0, 500);
         if (this.errors >= MAX_ERRORS) this.fail('策略错误过多（' + this.errors + ' 次），已停用');
       } else if (m.t === 'action') {
         this._settle(m);
@@ -188,16 +241,18 @@
       this.timer = 0;
       const p = this.pending;
       this.pending = null;
-      if (m.err) {
+      const err = m.err ? String(m.err).slice(0, 500) : '';
+      if (err) {
         this.errors++;
-        this.error = m.err;
+        this.error = err;
         if (this.errors >= MAX_ERRORS) { this.fail('策略错误过多（' + this.errors + ' 次），已停用'); p.resolve(null); return; }
       }
-      this.lastAction = m.action;
-      this.lastDebug = m.debug || [];
-      this.lastLogs = m.logs || [];
+      const action = sanitizeAction(m.action);
+      this.lastAction = action;
+      this.lastDebug = sanitizeDebug(m.debug);
+      this.lastLogs = sanitizeLogs(m.logs);
       this.timeoutStreak = 0;
-      p.resolve(m.action);
+      p.resolve(action);
     }
 
     newRound(round) {
@@ -278,13 +333,23 @@
     let id = 0;
     const jobs = new Map();
     worker.onmessage = (ev) => {
-      const m = ev.data;
-      if (m.t !== 'checkResult') return;
+      const m = ev && ev.data;
+      if (!m || typeof m !== 'object' || m.t !== 'checkResult') return;
       const job = jobs.get(m.id);
       if (!job) return;
       clearTimeout(job.timer);
       jobs.delete(m.id);
-      job.resolve(m.ok ? { ok: true, meta: m.meta, code: m.code } : { ok: false, error: m.error });
+      if (m.ok) {
+        const rawMeta = m.meta && typeof m.meta === 'object' ? m.meta : {};
+        const meta = {
+          name: String(rawMeta.name == null ? '' : rawMeta.name).slice(0, 80),
+          author: String(rawMeta.author == null ? '' : rawMeta.author).slice(0, 80),
+          desc: String(rawMeta.desc == null ? '' : rawMeta.desc).slice(0, 400),
+        };
+        job.resolve({ ok: true, meta, code: typeof m.code === 'string' ? m.code : undefined });
+      } else {
+        job.resolve({ ok: false, error: String(m.error == null ? '检查失败' : m.error).slice(0, 500) });
+      }
     };
     worker.onerror = () => {
       for (const [, job] of jobs) { clearTimeout(job.timer); job.resolve({ ok: false, error: '检查线程异常终止' }); }
@@ -313,7 +378,8 @@
    * cfgs: [{ name, code, brainSeed }]，顺序与 state.tanks 一致
    */
   function createBrains(cfgs, matchInfo, opts) {
-    // 坦克很多时不再一人开一个 Worker（几百个线程反而会拖死浏览器），改为全部在主线程跑
+    // 1–80 辆默认全部使用 Worker（每辆坦克独立沙箱 + 超时）；超过 80 辆由 app.js 改用简易 AI。
+    // forceLocal 仅保留给特殊环境/测试显式降级（主线程直跑没有沙箱与超时保护）。
     const useWorker = typeof Worker !== 'undefined' && !(opts && opts.forceLocal);
     return cfgs.map((c, i) => {
       const full = Object.assign({}, c, matchInfo, { round: matchInfo.round || 1 });

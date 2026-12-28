@@ -746,7 +746,7 @@ function createTankEngine() {
 
   // ---------------------------------------------------------------- 主循环
   function step(state, actions) {
-    if (state.over) return;
+    if (state.over) { state.events.length = 0; return; }
     state.events.length = 0;
     state.tick++;
     state.time = state.tick * DT;
@@ -1332,7 +1332,7 @@ function createTankEngine() {
       r: b.r, kind: b.big ? 'big' : b.kind, ghost: b.ghost, bounces: b.maxBounces - b.bounces, age: b.age, life: b.life,
     }));
     const items = state.items.map(it => ({ type: it.type, x: it.x, y: it.y, cx: it.cx, cy: it.cy, ttl: it.ttl }));
-    const beams = state.beams.map(bm => ({ owner: bm.owner, color: bm.color, points: bm.points, ttl: bm.ttl, maxTtl: bm.maxTtl }));
+    const beams = state.beams.map(bm => ({ owner: bm.owner, color: bm.color, points: bm.points.map(p => ({ x: p.x, y: p.y })), ttl: bm.ttl, maxTtl: bm.maxTtl }));
     const boost = !!t.effects.speed;
     const z = state.zone;
     return {
