@@ -224,9 +224,10 @@ npm test
 
 | 脚本 | 内容 |
 |---|---|
+| `tools/test-syntax.js` | 全量 `.js` 语法检查（`node --check`）、`index.html` 本地资源接线与加载顺序校验、冲突标记扫描 |
 | `tools/test-engine.js` | 地图、物理、熔岩、罚站、决胜时刻、沙箱地图一致性 |
 | `tools/test-docs.js` | `RULES.md` 中的数值/字段/`api` 与代码一致，示例策略可编译可运行 |
-| `tools/test-net.js` | 联机服务器：建房、准备、开局、聊天与限流、快照同步、断线接管、观战、断线重连、同账号双连接踢旧连接与房主补位、空闲房回收与重进、路径穿越防护（34 项） |
+| `tools/test-net.js` | 联机服务器：建房、准备、开局、聊天与限流、快照同步、断线接管、观战、断线重连、同账号双连接踢旧连接与房主补位、空闲房回收与重进、路径穿越防护（60 项） |
 
 ## 项目结构
 
@@ -238,13 +239,20 @@ pixel-tank-arena/
 │   ├── engine.js           对局引擎（地图、物理、子弹、道具、熔岩、计分）
 │   ├── runtime.js          策略可用 api（寻路、射线、弹道、模拟、驾驶）
 │   ├── brains.js           策略沙箱（Web Worker + 超时/异常保护）
+│   ├── builtin-collector.js 内置策略注册收集器
 │   ├── render.js           像素渲染
 │   ├── sprites.js          像素素材
-│   ├── app.js              界面逻辑（大厅、编队、策略库、编辑器、对战页）
-│   └── net.js              联机客户端（房间、快照镜像、输入上报）
+│   ├── app-storage.js      共享命名空间、全局实例、工具函数与 localStorage 持久化
+│   ├── app-lobby.js        大厅设置、参赛编队与随机填充组、策略库与导入导出
+│   ├── app-editor.js       策略编辑器、弹窗无障碍、API 速查、规则说明与道具图鉴
+│   ├── app-battle.js       对战循环、人机输入、战报/排行/监视器 HUD、结算与渲染循环
+│   ├── app.js              主协调器（统一引导各界面模块启动）
+│   ├── net.js              联机客户端（房间、快照镜像、输入上报）
+│   └── mobile.js           手机端适配（触屏摇杆、抽屉面板、横屏锁定）
 ├── strategies/             内置策略（13 个）
 ├── tools/
 │   ├── simulate.js         命令行批量模拟器
+│   ├── test-syntax.js      静态语法、资源接线与冲突标记自检
 │   ├── test-engine.js      引擎自检
 │   ├── test-docs.js        文档一致性自检
 │   ├── test-net.js         联机自检
